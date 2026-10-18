@@ -260,7 +260,7 @@ def measure(a, trace=None) -> dict:
                 for s in range(n):
                     u = (s + 0.5) / n
                     px, py = x0 + (x1 - x0) * u, y0 + (y1 - y0) * u
-                    hit = below.nearest(px, py, REACH)
+                    hit = below.nearest(px, py, REACH) if below is not None else None  # an overhang wall on layer 2
                     d = hit[0] if hit else None
                     # slopes: a step that continues from the layer below is a slope; a one-layer step is a ledge
                     if d is None or d < VERTICAL:

@@ -85,6 +85,11 @@ class Measure(unittest.TestCase):
         self.assertAlmostEqual(q["top"]["solid_mm"], 4 * H, places=3)  # top, two solid layers, the bridge
         self.assertEqual(q["top"]["solid_layers"], 4)
 
+    def test_an_overhang_wall_on_the_second_layer(self):
+        # no layer below to compare with yet; Bambu's own overhang label decides (a support-heavy print had one)
+        q = quality.measure(fake([walled(5), walled(5) + square(6, "Overhang wall")] + [walled(5)] * 4))
+        self.assertEqual(q["air"]["walls_mm"], 48.0)
+
     def test_layer_heights_leave_out_the_thick_bridge_tag(self):
         a = fake([walled(5)] * 3 + [walled(5) + [("Bridge", -4, 0, 4, 0, 0.4, 50.0)] * 5])
         a.layers[-1]["h"] = 0.4  # the tag a layer ends on can be the bridge's

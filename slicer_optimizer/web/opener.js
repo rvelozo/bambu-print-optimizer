@@ -66,6 +66,11 @@ export function enableDrop(onError) {
   });
 }
 
+// Shown in #banner when the app's code changed on disk after it started (runs and projects polls say "stale")
+export const STALE_NOTICE = `<div class="banner-row"><span>Slicer optimizer was updated after it started, so this page talks
+  to the old version. Quit and open it again to use the new one. A slice in progress starts again from zero; it doesn't resume.</span>
+  <button type="button" class="ghost" id="stale-quit">Quit</button></div>`;
+
 export async function quitApp(waiting) {
   if (waiting > 0 && !window.confirm(`${waiting} slice${waiting === 1 ? " is" : "s are"} still waiting. ` +
       "They'll continue the next time the app starts. Quit now?")) return;

@@ -394,7 +394,8 @@ function progress(o) {
     if (st) {
       const left = st.counts.queued + st.counts.active;
       detail = `${st.counts.done} of ${st.total} sliced` + (left && o.status !== "stopped" ? `, about ${st.eta_s ? fmtTime(st.eta_s) : "a moment"} to go` : "") +
-        (st.counts.error ? `, ${st.counts.error} failed` : "");
+        (st.counts.error ? `, ${st.counts.error} failed` : "") +
+        (st.counts.other_version ? `, ${st.counts.other_version} measured with another Bambu Studio version (left out)` : "");
     } else if (name === "combine" && o.stage === "done") detail = o.combine_knobs && o.combine_knobs.length ? "" : "not needed: fewer than two settings helped, or no budget left";
     else if (o.stage === "baseline" && i === 0) detail = "waiting for the current settings to be sliced";
     const w = st ? Math.round((100 * st.counts.done) / Math.max(1, st.total)) : state === "done" ? 100 : 0;

@@ -22,7 +22,7 @@ from pathlib import Path
 
 from . import gcode, quality
 
-VERSION = 11
+VERSION = 12
 MERGE_WIDTH_MM = 0.02
 OUTLINE_CLOSE_MM = 1.0
 MERGE_SPEED_REL = 0.05
@@ -94,9 +94,8 @@ def outline_areas(a: gcode.Analysis) -> list[float | None]:
     number of larger ones is a hole. The loops are the walls' centre lines, so each
     adds half its line width along its length: the part's edge is that far outside
     an outer loop and that far inside a hole's. Bambu sizes lines so that a solid
-    layer extrudes this area x its height. None when a layer's loops don't close:
-    Bambu's arc moves (G2/G3, with arc fitting on) aren't toolpath segments here,
-    so a curved wall printed as arcs leaves gaps.
+    layer extrudes this area x its height. None when a layer's loops don't close.
+    Arc moves (G2/G3, with arc fitting on) are here as their chords (gcode.ARC_CHORD_MM).
     """
     walls = {i for i, n in enumerate(a.features) if n in ("Outer wall", "Overhang wall")}
     outer = {i for i, n in enumerate(a.features) if n == "Outer wall"}

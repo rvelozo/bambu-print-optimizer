@@ -56,7 +56,7 @@ class Searches:
         for a in assignments:
             changes = search.changes_for(pr, plate, a)
             run = self.app.runs.add(plate, changes, None, "search" if changes else "baseline")  # named by its changes
-            if run["status"] in ("queued", "error", "cancelled"):
+            if self.app.needs_slice(run):
                 self.app.enqueue(run["id"], 1)
             candidates.append({"assignment": a, "run_id": run["id"]})
         item = {"id": uuid.uuid4().hex[:10], "plate": plate, "kind": kind, "knobs": knobs,
@@ -84,6 +84,16 @@ class Searches:
                 self.app.enqueue(run["id"], 1)
         return self.view(item)
 
+    def remeasure(self, search_id: str) -> int:
+        """Slice again the candidates another Bambu Studio measured: one search compares one version."""
+        n = 0
+        for c in self.items[search_id]["candidates"]:
+            run = self.app.runs.runs.get(c["run_id"])
+            if run and run["status"] == "done" and not self.app.runs.measured_now(run):
+                self.app.enqueue(run["id"], 1)
+                n += 1
+        return n
+
     def current(self) -> list[dict]:
         """Searches of the loaded version of the file, newest first."""
         def sha_of(item):
@@ -99,10 +109,12 @@ class Searches:
         runs = self.app.runs.runs
         bases = self.app.baselines()
         cands, walls = [], []
-        counts = {"done": 0, "queued": 0, "error": 0, "cancelled": 0, "active": 0}
+        counts = {"done": 0, "queued": 0, "error": 0, "cancelled": 0, "active": 0, "other_version": 0}
         for c in item["candidates"]:
             run = runs.get(c["run_id"]) or {"status": "missing"}
             status = run.get("status")
+            if status == "done" and not self.app.runs.measured_now(run):
+                status = "other_version"  # hidden with the run list's other-version runs; never on the front
             if status in ("slicing", "analysing"):
                 counts["active"] += 1
             elif status in counts:
@@ -111,7 +123,8 @@ class Searches:
             if status == "done" and m.get("samples") and m.get("wall_s"):
                 walls.append(m["wall_s"])
             cands.append({"assignment": c["assignment"], "run_id": c["run_id"], "status": status,
-                          "label": run.get("label"), "goals": self.app.goals_of(run, bases.get(run.get("plate"))) if run.get("goals") else None,
+                          "label": run.get("label"),
+                          "goals": self.app.goals_of(run, bases.get(run.get("plate"))) if run.get("goals") else None,
                           "error": run.get("error"), "pinned": run.get("pinned", False)})
         remaining = counts["queued"] + counts["active"]
         per = statistics.median(walls) if walls else None

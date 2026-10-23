@@ -2,6 +2,11 @@
 
 Used by `slicer-opt open` and by the macOS launcher (macos/make-app.sh), which
 runs without a terminal: then problems are shown in a macOS alert.
+
+An app that was started before its code changed (an update, a commit) keeps
+running the old code while the pages it serves come from disk. Opening a project
+then restarts it, unless it has slices waiting or running: those would start
+again from zero, so it keeps running and its pages say why.
 """
 
 from __future__ import annotations
@@ -31,6 +36,61 @@ def _request(url: str, payload: dict | None = None, timeout: float = 30):
                                  method="POST" if data is not None else "GET")
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.loads(r.read())
+
+
+def health(base: str) -> dict | None:
+    """What /api/health says, or None if nothing answers."""
+    try:
+        return _request(f"{base}/api/health", timeout=2)
+    except (urllib.error.URLError, ConnectionError, TimeoutError, OSError, ValueError):
+        return None
+
+
+def _busy(base: str, info: dict) -> int | None:
+    """Slices waiting or running in the app at `base` (None if it can't say)."""
+    if isinstance(info.get("busy"), int):
+        return info["busy"]
+    try:  # an app from before 2026-10-23 has no "busy" in /api/health; its projects list counts them
+        waiting = _request(f"{base}/api/projects", timeout=5).get("waiting")
+    except (urllib.error.URLError, ConnectionError, TimeoutError, OSError, ValueError):
+        return None
+    return waiting if isinstance(waiting, int) else None
+
+
+def _quit(base: str, wait_s: float) -> None:
+    """Ask the app to quit and wait until it has let go of its data folder (server.lock)."""
+    from .server import running_instance
+    req = urllib.request.Request(f"{base}/api/quit", data=b"", method="POST")  # bodyless: no Content-Type
+    try:
+        urllib.request.urlopen(req, timeout=10).read()
+    except (urllib.error.URLError, ConnectionError, TimeoutError, OSError):
+        pass  # it may close the connection as it stops
+    t0 = time.monotonic()
+    while running_instance() is not None:
+        if time.monotonic() - t0 > wait_s:
+            raise LaunchError(f"the running app didn't stop within {wait_s:.0f} s; quit it from its page and try again")
+        time.sleep(0.1)
+
+
+def restart_if_stale(base: str, wait_s: float = 30) -> bool:
+    """Quit the app at `base` if it runs older code than what's on disk and has nothing to slice.
+    True if it was stopped (start it again)."""
+    from .server import code_fingerprint
+    info = health(base)
+    if info is None or info.get("code") == code_fingerprint():
+        return False
+    busy = _busy(base, info)
+    if busy is None or busy > 0:
+        what = f"{busy} slice{'s' if busy != 1 else ''} waiting" if busy else "slices it may be running"
+        print(f"slicer-opt: the running app is older than this code, but it has {what}; it keeps running "
+              "(quit it and open it again to update)", file=sys.stderr)
+        return False
+    _quit(base, wait_s)
+    LOG.parent.mkdir(parents=True, exist_ok=True)
+    with open(LOG, "a") as log:
+        log.write(f"\n--- {time.strftime('%Y-%m-%d %H:%M:%S')} restarted: its code changed "
+                  f"({info.get('code') or 'no fingerprint'} -> {code_fingerprint()})\n")
+    return True
 
 
 def running(base: str) -> bool:
@@ -66,10 +126,14 @@ def ensure_running(port: int, wait_s: float = 20) -> str:
     from .server import running_instance
     other = running_instance()
     if other and other.get("port") and running(f"http://127.0.0.1:{other['port']}"):
-        return f"http://127.0.0.1:{other['port']}"  # already running, maybe on another port
-    base = f"http://127.0.0.1:{port}"
-    if running(base):
-        return base
+        base = f"http://127.0.0.1:{other['port']}"  # already running, maybe on another port
+        if not restart_if_stale(base):
+            return base
+        port = other["port"]  # where its open pages expect it
+    else:
+        base = f"http://127.0.0.1:{port}"
+        if running(base):
+            return base
     start_server(port)
     t0 = time.monotonic()
     while time.monotonic() - t0 < wait_s:

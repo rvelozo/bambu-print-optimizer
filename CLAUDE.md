@@ -8,9 +8,10 @@ All five phases of the plan are built: P1 command-line core, P2 time model and w
 
 Reference project: a set of silica gel drawer panels (a flat lid, two rails and
 a grid panel, "v7"; an earlier "v6" version too), printed on a Bambu Lab P2S
-with Bambu Studio 02.08.04.57 on macOS. Numbers below called "the v7 lid / rails
-/ panel" were measured on it. The integration tests use it when
-`SLICER_OPT_V7` (and `SLICER_OPT_V6_DIR`) point at copies; otherwise they skip.
+with Bambu Studio 02.08.04.57, later 02.08.02.61, on macOS. Numbers below called
+"the v7 lid / rails / panel" were measured on it. The integration tests use it
+when `SLICER_OPT_V7` (and `SLICER_OPT_V6_DIR`, `SLICER_OPT_CIRCLE` for a
+multi-filament project) point at copies; otherwise they skip.
 
 ## Rules for working here
 
@@ -52,7 +53,12 @@ with Bambu Studio 02.08.04.57 on macOS. Numbers below called "the v7 lid / rails
 
 Run: `./slicer-opt <command>` (no install needed; stdlib only, Python ≥ 3.10).
 Tests: `python3 -m unittest discover -s tests -t .`; add `SLICER_OPT_SLOW=1` to
-include the panel plates (~1.5 min each).
+include the panel plates (~1.5 min each). Tests slice into their own cache
+(`tests/__init__.py` sets `SLICER_OPT_CACHE` to `slicer-optimizer-tests` next to
+the app's before bambu is imported) and check baselines with
+`check_time_model` (the model against the slice's result.json), never against
+one version's absolute times. `ServerApi` drops the panel baseline unless SLOW:
+on a cold cache every trial waited behind its two slices (300 s timeout).
 
 ## The app (server.py)
 
@@ -84,6 +90,35 @@ include the panel plates (~1.5 min each).
   (`Runs.update` ignores unknown ids); the worker can't die on its bookkeeping.
 - Saving a run as a .3mf pins it and records `saved_as`: Prints lists search
   runs only when pinned or saved.
+- Every run records `bambu_studio`, the version that sliced it (runs from
+  before 2026-10-23: their cache folder's suffix, `server.studio_of`), and so
+  do print-log entries. Another version slices the same bytes to other times
+  (v7 rails: 5017.74 s with 02.08.04.57, 5001.77 s with 02.08.02.61, above the
+  10 s threshold), so `Runs.measured_now` hides done runs of another version
+  from `current()` and from every comparison (`goals_of`, `quality_of`,
+  `baseline()`, designer and optimizer counts as `other_version`, Overview).
+  `App.load`, and `sync_version` on each runs poll and hub tick, re-queue only
+  the baselines (priority 0); the runs poll's `other_version` note offers
+  "Re-measure N runs" (POST `remeasure`, priority 2, with an estimate from their
+  recorded slice and analysis times). An unfinished optimization re-queues its
+  own other-version candidates.
+- A `METRICS_VERSION` (or layers) bump recomputes from the run's own folder
+  (`App._own_slice` → `bambu.load_result`: result.json, meta.json, the G-code):
+  no build, no slice. Only a run whose folder is gone, or of another version,
+  is sliced again.
+- `server.CODE` is a fingerprint of the package's *.py and *.json at import
+  (~1 ms; web/ is read per request, so it doesn't count). `/api/health` returns
+  it with `busy` (runs waiting or slicing); the runs and projects polls return
+  `stale` (the code on disk changed), shown in `#banner` on both pages.
+  `launcher.ensure_running` quits a stale app that isn't busy (POST quit, wait
+  for server.lock) and starts it again on the same port; a busy one keeps
+  running (a restart would slice from zero). For apps from before this,
+  `busy` comes from `/api/projects`' `waiting`.
+- `slicer-opt cache` reports per version, used by runs or not (every project's
+  runs.json, `server.referenced_slices`). `--prune` removes other versions'
+  slices, unused ones older than `--days` (30) and work-* older than 1 h, and
+  refuses while an app with other code runs (old code would list and re-slice
+  the removed runs).
 - Native dialogs run `osascript` from the server. The dialog window opens at
   window layer 8, above app windows (measured with CGWindowList), but focus
   stays in the browser until it's clicked. Quitting stops a running slice
@@ -101,7 +136,10 @@ include the panel plates (~1.5 min each).
 - The line "Invalid T command (T65535)" in the log is harmless.
 - Repeat slices of the same bytes: lid and rails identical every time; the v7
   panel's time varied 14230.56–14244.35 s over four runs (Travel/Undefined
-  move most; grams identical). `bambu.py` keeps every real slice as a sample,
+  move most; grams identical). With 02.08.02.61 (2026-10-23): lid 8663.40 s
+  four times and rails 5001.77 / 5001.77 / 5001.70 / 5001.77 s on a quiet
+  machine, but while other slices ran at the same time the lid's two baseline
+  slices differed by 2.74 s and the rails' by 2.88 s (4998.89 / 5001.77). `bambu.py` keeps every real slice as a sample,
   trials slice the baseline twice, and differences inside the measured noise
   (3× the spread, at least 0.2 % of the time) count as no change.
 - `project_settings.config` re-serializes byte-for-byte as
@@ -142,7 +180,8 @@ include the panel plates (~1.5 min each).
 `gcode.py` follows Bambu's estimator, not PrusaSlicer's: vector-jerk junctions,
 centripetal speed limit for direction changes under ~29°, arcs as single
 blocks along tangents (the arc's safe speed and E axis speed carry over from the
-previous move), travel booked as "Undefined" except in custom G-code, dwells
+previous move; an extruding arc's toolpath is its chords), travel booked as
+"Undefined" except in custom G-code, dwells
 (G4, M400 S) added to the next queued block and dropped when fewer than two
 blocks are queued (so the end G-code's 2 × M400 S180 never count), G29 adds
 `machine_prepare_compensation_time` only inside `M622 J1`, the first `T<n>`
@@ -157,7 +196,9 @@ for the estimator, so `;VG1 E… F…` (de-retract and the virtual flush between
 and `VFLUSH_START` switch the role to Flush until their END tag. The header's
 `total filament length/weight` and `filament:` lines list one value per
 filament used, and the length includes flushed filament, so it no longer equals
-the G1 extrusion.
+the G1 extrusion. With 02.08.02.61 (2026-10-23) plate 1's Top surface reads
+0.264 s (0.032 %) under Bambu's on two fresh slices (total within 0.003 %), just
+over the tests' 0.03 % per feature: not explained yet (the v7 plates match).
 
 Bambu adds block times up in single-precision floats (the total and each
 role). Block times below a float's resolution are partly lost: 6 s of a 3.5 h
@@ -223,11 +264,15 @@ an override written there slices the same as the print-wide value.
   94.75 / 95.21 / 96.04 (was 94.16 / 94.60 / 95.40). Counting layers with any
   sparse infill doesn't tell a plate from a block: 8 of the lid's 11 slab
   layers have some (its front bar).
-- G2/G3 arcs aren't toolpath segments (gcode.py times them as one block but
-  records no segment), so with arc fitting on (Bambu's default; the v7 file
-  turns it off) outer loops have gaps: the outline is None and so is the
-  proxy ("can't be measured"). `optimize.measurable` drops a goal the
-  baseline can't measure from the weights, or nothing would be picked.
+- G2/G3 arcs (arc fitting, on in Bambu's default process; the v7 file turns
+  it off) are timed as one block and recorded as equal chords within
+  `gcode.ARC_CHORD_MM` (5 µm) of the arc, sharing its extrusion and its time.
+  The same plates sliced with arc fitting on and off read the same stiffness
+  (v7 lid 95.21 %, rails 55.05 %, ge-circle plates 32.13 / 83.87 %) and
+  outlines within 0.05 % per layer, and the extrusion adds up to the header.
+  Before the chords, arc-fitted loops had gaps and the proxy read None.
+  `optimize.measurable` drops a goal the baseline can't measure from the
+  weights, or nothing would be picked.
 - The panel's grid: the coarse layers' 1938 openings are holes in the outline
   (layers 1-4 read 0.94-0.98). The fine bars over them are Outer wall and
   Overhang wall lines over air and read 1.39-1.41, like a thick bridge layer.

@@ -17,6 +17,7 @@ import gzip
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -62,6 +63,7 @@ class SliceResult:
     samples: int = 1
     noise_s: float | None = None  # max - min of total_s over samples; None with one sample
     filament_g: dict[int, float] = field(default_factory=dict)  # grams per filament slot (1-based)
+    version: str | None = None  # the Bambu Studio that sliced it
 
     @property
     def support_s(self) -> float:
@@ -105,7 +107,7 @@ def _sample(result: dict, plate: int, wall_s: float) -> dict:
 
 
 def _from_result(result: dict, plate: int, sha: str, wall_s: float, cached: bool, folder: Path,
-                 samples: list[dict]) -> SliceResult:
+                 samples: list[dict], version: str | None = None) -> SliceResult:
     entry = _plate_entry(result, plate)
     totals = [x["total_s"] for x in samples]
     return SliceResult(
@@ -123,7 +125,36 @@ def _from_result(result: dict, plate: int, sha: str, wall_s: float, cached: bool
         samples=len(samples),
         noise_s=(max(totals) - min(totals)) if len(totals) > 1 else None,
         filament_g={int(f["id"]): float(f.get("total_used_g", 0.0)) for f in entry.get("filaments", []) if "id" in f},
+        version=version,
     )
+
+
+_FOLDER = re.compile(r"[0-9a-f]{24}-p\d+-(.+)")
+
+
+def version_of_folder(folder: str | os.PathLike | None) -> str | None:
+    """The Bambu Studio version in a cache folder's name (`<sha>-p<plate>-<version>`)."""
+    m = _FOLDER.fullmatch(Path(folder).name) if folder else None
+    return m.group(1) if m else None
+
+
+def load_result(folder: str | os.PathLike, plate: int) -> SliceResult | None:
+    """A slice already in the cache, read from its own folder; None if it isn't complete.
+
+    Never slices: this is how stored runs get new metrics after an update, and the
+    folder may be from another Bambu Studio version than the installed one.
+    """
+    folder = Path(folder)
+    try:
+        meta = json.loads((folder / "meta.json").read_text())
+        result = json.loads((folder / "result.json").read_text())
+    except (OSError, ValueError):
+        return None
+    samples = meta.get("samples") or []
+    if not samples:
+        return None
+    return _from_result(result, plate, meta.get("sha256", ""), samples[0]["wall_s"], True, folder, samples,
+                        meta.get("version") or version_of_folder(folder))
 
 
 _running: set[subprocess.Popen] = set()
@@ -222,7 +253,7 @@ def slice_bytes(data: bytes, plate: int, *, use_cache: bool = True, repeats: int
     meta_path.write_text(json.dumps({"sha256": sha, "plate": plate, "version": version,
                                      "created": time.time(), "samples": samples}))
     result = json.loads((folder / "result.json").read_text())
-    return _from_result(result, plate, sha, round(first_wall, 2), cached, folder, samples)
+    return _from_result(result, plate, sha, round(first_wall, 2), cached, folder, samples, version)
 
 
 def slice_file(path: str | os.PathLike, plate: int, **kw) -> SliceResult:
@@ -249,6 +280,59 @@ def cache_size() -> tuple[int, int]:
     n = sum(1 for d in root.iterdir() if d.is_dir() and not d.name.startswith("work-"))
     size = sum(f.stat().st_size for f in root.rglob("*") if f.is_file())
     return n, size
+
+
+def _dir_size(d: Path) -> int:
+    return sum(f.stat().st_size for f in d.rglob("*") if f.is_file())
+
+
+def _created(d: Path) -> float:
+    """When the slice was last written (meta.json's time; the folder's otherwise)."""
+    try:
+        return float(json.loads((d / "meta.json").read_text())["created"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return d.stat().st_mtime
+
+
+def cache_entries() -> list[dict]:
+    """Every folder in the slice cache: {"path", "name", "version", "bytes", "created", "work"}."""
+    root = CACHE / "slices"
+    out = []
+    for d in sorted(root.iterdir()) if root.exists() else []:
+        if not d.is_dir():
+            continue
+        work = d.name.startswith("work-")
+        out.append({"path": d, "name": d.name, "version": None if work else version_of_folder(d),
+                    "bytes": _dir_size(d), "created": d.stat().st_mtime if work else _created(d), "work": work})
+    return out
+
+
+def prune_plan(entries: list[dict], referenced: set[str], installed: str | None, days: float,
+               work_age_s: float = 3600, now: float | None = None) -> list[tuple[dict, str]]:
+    """What `cache --prune` removes, with why: slices of other Bambu Studio versions, slices no
+    run uses that are older than `days`, and work folders of slices killed midway (older than
+    an hour: another process may be slicing). Without a known installed version nothing is
+    removed for its version."""
+    now = time.time() if now is None else now
+    out = []
+    for e in entries:
+        if e["work"]:
+            if now - e["created"] > work_age_s:
+                out.append((e, "left by a stopped slice"))
+        elif installed and e["version"] != installed:
+            out.append((e, f"Bambu Studio {e['version'] or 'unknown'}"))
+        elif e["name"] not in referenced and now - e["created"] > days * 86400:
+            out.append((e, "no run uses it"))
+    return out
+
+
+def remove_entries(plan: list[tuple[dict, str]]) -> int:
+    """Delete these cache folders (from prune_plan). Returns the bytes freed."""
+    freed = 0
+    for e, _ in plan:
+        shutil.rmtree(e["path"], ignore_errors=True)
+        freed += e["bytes"]
+    return freed
 
 
 def clear_cache() -> None:

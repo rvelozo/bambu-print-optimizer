@@ -86,7 +86,7 @@ Basic. `tools/readme_screenshots.py` retakes them.
 
 ## Requirements
 
-- Bambu Studio. Tested with 02.08.04.57.
+- Bambu Studio. Tested with 02.08.04.57 and 02.08.02.61.
 - Python 3.10 or newer. No other packages.
 - macOS works out of the box. Windows and Linux need three settings (below)
   and haven't been tested yet; reports and fixes are welcome.
@@ -102,7 +102,9 @@ cd bambu-print-optimizer
 `open` starts the app in the background and opens it in your browser at
 http://127.0.0.1:8765. Open a `.3mf` there (choose it, paste its path, or drop
 it on the page), pick a plate, and start on the Optimize tab. The Quit button
-stops the app.
+stops the app. After an update (`git pull`), `open` restarts an app that's
+still running the old code, unless it has slices waiting; then its pages ask
+you to quit and open it again.
 
 ![The home page: open a project by choosing it, pasting its path or dropping it; recent projects below](docs/images/home.png)
 
@@ -156,6 +158,11 @@ Windows. `SLICER_OPT_DATA`, `SLICER_OPT_CACHE` and `SLICER_OPT_LOG` move them.
   sliced by Bambu Studio's command line. Time, weight and time per feature come
   from the slicer's own report. Results are cached by the exact file, plate and
   Bambu Studio version, so asking again costs nothing.
+- **One Bambu Studio version at a time.** Another version slices the same file
+  to other times (seconds on a plate), so each run records the version that
+  measured it and is only compared with runs of that version. After an update
+  or a downgrade, the current settings are sliced again on their own; older
+  runs are hidden, with a button to re-measure them.
 - **Noise.** Some plates slice to slightly different times when sliced twice
   (seconds on a 4-hour plate). The current settings are sliced twice, and
   changes smaller than that noise, or than 0.2 %, count as no change.
@@ -188,7 +195,7 @@ The app's features are also commands:
 ./slicer-opt serve [PROJECT.3mf] [--port 8765]
 ./slicer-opt log PROJECT.3mf --plate N --time 2h10m [--weight 129.5] [--outcome ok|partial|failed] [--issue ...] [--test]
 ./slicer-opt prints PROJECT.3mf
-./slicer-opt cache [--clear]
+./slicer-opt cache [--prune [--days 30]] [--dry-run] [--clear]
 ```
 
 - **info** lists plates, objects, per-object and per-part overrides, each
@@ -212,7 +219,10 @@ The app's features are also commands:
   runs per data folder.
 - **log** and **prints** record real prints and compare them with Bambu's
   estimates, per printer and filament.
-- **cache** shows or clears the slice cache.
+- **cache** shows the slice cache's size per Bambu Studio version, and how much
+  of it runs use. `--prune` removes other versions' slices, unused slices older
+  than `--days` and folders left by stopped slices (`--dry-run` lists them);
+  `--clear` removes everything.
 
 ## Data and privacy
 
@@ -227,11 +237,14 @@ folder. The 3D view loads three.js from cdn.jsdelivr.net.
 python3 -m unittest discover -s tests -t .
 ```
 
-Integration tests slice a reference project and compare against numbers
-measured with Bambu Studio 02.08.04.57; they run when `SLICER_OPT_V7` points at
-it and skip otherwise. `SLICER_OPT_SLOW=1` adds the slow plates. Paths like
+Integration tests slice reference projects with the installed Bambu Studio and
+check the time model against what it reports, and changes against numbers
+measured with 02.08.04.57 and 02.08.02.61; they run when `SLICER_OPT_V7` (and
+`SLICER_OPT_V6_DIR`, `SLICER_OPT_CIRCLE` for a multi-color project) point at
+them and skip otherwise. `SLICER_OPT_SLOW=1` adds the slow plates. Paths like
 these can go in a git-ignored `.env.local` at the repository root, one
-`NAME=value` per line.
+`NAME=value` per line. The tests slice into their own cache
+(`slicer-optimizer-tests` next to the app's), never the app's.
 
 ## License
 

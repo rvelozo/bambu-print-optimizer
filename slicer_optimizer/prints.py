@@ -74,6 +74,7 @@ class PrintLog:
             "date": entry.get("date") or time.strftime("%Y-%m-%d"),
             "kind": entry.get("kind", "part"), "plate": entry.get("plate"), "run_id": entry.get("run_id"),
             "label": entry.get("label", ""), "sha": entry.get("sha"),
+            "bambu_studio": entry.get("bambu_studio"),  # the version whose estimate predicted_s is
             "printer": entry.get("printer"), "filament": entry.get("filament"),
             "predicted_s": entry.get("predicted_s"), "predicted_g": entry.get("predicted_g"),
             "actual_s": actual_s, "actual_g": actual_g,

@@ -307,7 +307,7 @@ def recommend(points: list[dict], weights: dict, limits: dict) -> dict:
 def measurable(weights: dict, base_goals: dict) -> dict:
     """The weights of the goals the plate's current settings could be measured on.
 
-    A goal no slice can measure (the stiffness proxy on walls printed as arcs)
+    A goal no slice can measure (the stiffness proxy where outer walls don't close)
     would leave no point with every chosen goal, and no pick at all.
     """
     if not base_goals:
@@ -451,6 +451,9 @@ class Optimizations:
 
     def _advance(self, item: dict) -> None:
         plate = item["plate"]
+        for sid in item["searches"].values():  # Bambu Studio changed midway: one version for every number
+            if sid in self.app.searches.items:
+                self.app.searches.remeasure(sid)
         if item["stage"] == "baseline":
             base = self._baseline(plate)
             if not base or base.get("status") in ("queued", "slicing", "analysing"):
@@ -506,7 +509,7 @@ class Optimizations:
         base_goals = (self.app.goals_of(base, base) if base else None) or {}
         tol = {**NOISE, "time_s": ((base or {}).get("metrics") or {}).get("tolerance_s") or 0.0}
         points, seen, solo = [], set(), {}
-        counts = {"done": 0, "total": 0, "left": 0, "error": 0}
+        counts = {"done": 0, "total": 0, "left": 0, "error": 0, "other_version": 0}
         measure_slices = 0
         for stage in ("measure", "combine"):
             sid = item["searches"].get(stage)
@@ -522,7 +525,9 @@ class Optimizations:
                 seen.add(c["run_id"])
                 counts["total"] += 1
                 st = run.get("status")
-                if st == "done" and run.get("goals"):
+                if st == "done" and not self.app.runs.measured_now(run):
+                    counts["other_version"] += 1  # another Bambu Studio's numbers: never against this baseline
+                elif st == "done" and run.get("goals"):
                     counts["done"] += 1
                     goals = self.app.goals_of(run, base)
                     points.append({**goals, "run_id": c["run_id"], "assignment": c["assignment"],
@@ -534,7 +539,7 @@ class Optimizations:
                     counts["left"] += 1
                 elif st == "error":
                     counts["error"] += 1
-        if base and base.get("status") == "done" and base["id"] not in seen and base.get("goals"):
+        if self.app.usable(base) and base["id"] not in seen and base.get("goals"):
             points.append({**base_goals, "run_id": base["id"], "assignment": {}, "label": "Current settings"})
         eff = effects(item.get("knobs", []), solo, base_goals, item["weights"], tol) if base_goals else []
         return {"base": base, "base_goals": base_goals, "points": points, "effects": eff, "counts": counts,

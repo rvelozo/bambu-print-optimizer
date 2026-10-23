@@ -86,7 +86,8 @@ class HubTest(unittest.TestCase):
         # removed run raised KeyError twice and ended the one thread that slices for every project.
         slicing, release = threading.Event(), threading.Event()
         res = SimpleNamespace(folder=Path(self.tmp.name), sha256="0" * 64, total_s=100.0, model_s=90.0, grams=10.0,
-                              support_s=0.0, noise_s=0.0, samples=1, tolerance_s=0.5, wall_s=1.0, feature_s={})
+                              support_s=0.0, noise_s=0.0, samples=1, tolerance_s=0.5, wall_s=1.0, feature_s={},
+                              version="02.08.02.61")
         analysis = {"flow": {"cap": None, "near_cap_s": 0.0}, "filament": {}, "quality": None, "layers": []}
 
         def slice_bytes(data, plate, repeats=1):

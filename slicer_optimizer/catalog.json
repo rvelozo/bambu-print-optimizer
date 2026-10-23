@@ -26,7 +26,7 @@
    "unit": "%",
    "better": "higher",
    "source": "proxy",
-   "explain": "Bending stiffness of the printed material per layer, relative to a solid part of the same height. Beam theory with perfect layer bonding: compare variants of one flat part, not different parts. It sees how much plastic each layer holds, not the infill's shape. Not measured when walls print as arcs (Arc fitting on).",
+   "explain": "Bending stiffness of the printed material per layer, relative to a solid part of the same height. Beam theory with perfect layer bonding: compare variants of one flat part, not different parts. It sees how much plastic each layer holds, not the infill's shape.",
    "want": "Stronger"
   },
   "quality": {

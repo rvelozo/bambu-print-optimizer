@@ -315,8 +315,11 @@ def _effect(app, base: dict, other: dict) -> dict:
     return out
 
 
-def _state(run: dict | None) -> str | None:
-    return None if run is None else run.get("status")
+def _state(app, run: dict | None) -> str | None:
+    """A run's status; another Bambu Studio's numbers count as not measured (Explain measures them again)."""
+    if run is None or (run.get("status") == "done" and not app.runs.measured_now(run)):
+        return None
+    return run.get("status")
 
 
 class Overviews:
@@ -329,7 +332,7 @@ class Overviews:
             return None
         runs = self.app.runs
         run = runs.find(plate, diff["changes"])
-        if run is None or run["status"] == "cancelled":
+        if run is None or run["status"] == "cancelled" or not runs.measured_now(run):
             if run is None:
                 run = runs.add(plate, diff["changes"], f"Bambu default ({diff['reference']})", "reference")
             self.app.enqueue(run["id"], 0)  # what the Overview tab shows first: ahead of searches, like a trial
@@ -342,7 +345,7 @@ class Overviews:
         diff = differences(project, plate)
         for g in revert_groups(diff):
             run = self.app.runs.find(plate, g["changes"])
-            if run is None or run["status"] == "cancelled":
+            if run is None or run["status"] == "cancelled" or not self.app.runs.measured_now(run):
                 if run is None:
                     run = self.app.runs.add(plate, g["changes"], f"{g['name']} at the default", "revert")
                 self.app.enqueue(run["id"], 1)
@@ -354,7 +357,7 @@ class Overviews:
         diff = differences(project, plate)
         base = self.app.baseline(plate)
         ref = self.reference_run(plate, diff)
-        done = lambda r: r is not None and r.get("status") == "done" and r.get("goals")
+        done = lambda r: self.app.usable(r) and r.get("goals")  # never across Bambu Studio versions
         comparison = None
         if done(base) and (done(ref) or (diff["found"] and not diff["changes"])):
             other = ref if ref is not None else base
@@ -372,17 +375,18 @@ class Overviews:
         for g in revert_groups(diff):
             run = self.app.runs.find(plate, g["changes"])
             groups.append({"key": g["key"], "name": g["name"], "run_id": run["id"] if run else None,
-                           "status": _state(run), "error": (run or {}).get("error"),
+                           "status": _state(self.app, run), "error": (run or {}).get("error"),
                            "effect": _effect(self.app, base, run) if done(base) and done(run) else None})
         base_metrics = (base or {}).get("metrics") or {}
         return {"plate": plate, "characteristics": characteristics(project, plate), "reference": diff["reference"],
                 "found": diff["found"], "process": diff["process"], "rows": diff["rows"],
                 "unrecorded": [settings.display_name(k) for k in diff["unrecorded"]],
                 "tuning_changes": len(diff["changes"]), "groups": groups, "per_slice_s": per,
-                "base": {"run_id": (base or {}).get("id"), "status": _state(base), "goals": (base or {}).get("goals"),
+                "base": {"run_id": (base or {}).get("id"), "status": _state(self.app, base),
+                         "goals": base["goals"] if done(base) else None,
                          "quality": base_metrics.get("quality"), "filament": base_metrics.get("filament")},
-                "ref": {"run_id": (ref or {}).get("id"), "status": _state(ref), "error": (ref or {}).get("error"),
-                        "goals": (ref or {}).get("goals")},
+                "ref": {"run_id": (ref or {}).get("id"), "status": _state(self.app, ref), "error": (ref or {}).get("error"),
+                        "goals": ref["goals"] if done(ref) else None},
                 "comparison": comparison}
 
 

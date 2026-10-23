@@ -221,8 +221,12 @@ a.proj-name:hover { text-decoration: underline; }
 .banner { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; padding: 10px 20px; font-size: 14px;
   background: color-mix(in srgb, var(--accent) 18%, var(--panel)); border-bottom: 1px solid var(--line); }
 .banner.bad { background: color-mix(in srgb, var(--bad) 14%, var(--panel)); color: var(--ink); }
+.banner { flex-direction: column; align-items: stretch; }
+.banner-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; }
 .banner .ghost { background: var(--panel); }
 .runs-older { margin-top: 6px; }
+.runs-older .link { display: block; margin-top: 4px; text-align: left; }
+.run-version { white-space: nowrap; }
 
 .plates button { display: grid; grid-template-columns: auto auto; column-gap: 10px; align-items: center; }
 .plate-thumb { grid-row: 1 / 3; width: 38px; height: 38px; border-radius: 6px; background: var(--plate); object-fit: contain; padding: 2px; }

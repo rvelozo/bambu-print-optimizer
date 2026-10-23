@@ -1,7 +1,7 @@
 import { LayerView, parseLayer } from "./layerview.js";
 import { featureColor, RAMP_CSS } from "./colors.js";
 import { layerBars, layerLines, featureBars, fmtTime, fmtDelta } from "./charts.js";
-import { enableDrop, escapeHtml, quitApp } from "./opener.js";
+import { enableDrop, escapeHtml, quitApp, STALE_NOTICE } from "./opener.js";
 import { nameOf, openPicker, valueText } from "./settingpicker.js";
 
 const $ = (id) => document.getElementById(id);
@@ -80,7 +80,7 @@ function deltaSpan(v, base, fmt, unit = "") {
 
 let runsSignature = "";
 function renderRuns(force = true) {
-  const sig = JSON.stringify([state.plate, state.A, state.B, plateRuns().map((r) => [r.id, r.status, r.label, r.metrics && r.metrics.total_s, r.error])]);
+  const sig = JSON.stringify([state.plate, state.A, state.B, plateRuns().map((r) => [r.id, r.status, r.label, r.metrics && r.metrics.total_s, r.error, r.bambu_studio])]);
   if (!force && sig === runsSignature) return;
   runsSignature = sig;
   const list = $("runs");
@@ -98,6 +98,7 @@ function renderRuns(force = true) {
       numbers = `${fmtTime(m.total_s)}${bm ? deltaSpan(m.total_s, bm.total_s, fmtDelta) : ""}, ` +
                 `${m.grams.toFixed(2)} g${bm ? deltaSpan(m.grams, bm.grams, null, " g") : ""}`;
       if (m.support_s > 0) numbers += `, <span class="bad">supports ${fmtTime(m.support_s)}</span>`;
+      if (r.bambu_studio) numbers += ` <span class="run-version" title="Sliced with Bambu Studio ${escapeHtml(r.bambu_studio)}">· Bambu ${escapeHtml(r.bambu_studio)}</span>`;
     }
     const status = r.status === "done" ? "" :
       r.status === "error" ? `<div class="run-status error">${escapeHtml(r.error || "failed")}</div>` :
@@ -174,24 +175,28 @@ async function savePrompt(r) {
 // ---- the file on disk -----------------------------------------------------------------
 
 let bannerState = "";
-function renderBanner(disk) {
+function renderBanner(disk, stale) {
   const box = $("banner");
-  if (disk === bannerState) return;
-  bannerState = disk;
+  const key = `${disk}|${stale}`;
+  if (key === bannerState) return;
+  bannerState = key;
+  const rows = [];
+  if (stale) rows.push(STALE_NOTICE);
   if (disk === "changed") {
-    box.className = "banner";
-    box.innerHTML = `<span>${escapeHtml(state.project.name)} changed on disk since it was loaded. These results are for the earlier version.</span>
-      <button type="button" class="ghost" id="reload">Load the new version</button>`;
-    $("reload").onclick = async () => {
-      $("reload").disabled = true;
-      try { await api("reload", { method: "POST" }); location.reload(); }
-      catch (e) { $("reload").disabled = false; window.alert(e.message); }
-    };
+    rows.push(`<div class="banner-row"><span>${escapeHtml(state.project.name)} changed on disk since it was loaded. These results are for the earlier version.</span>
+      <button type="button" class="ghost" id="reload">Load the new version</button></div>`);
   } else if (disk === "missing") {
-    box.className = "banner bad";
-    box.innerHTML = `<span>${escapeHtml(state.project.name)} was moved or deleted. Its results stay here; to slice again, open the file from its new place.</span>`;
+    rows.push(`<div class="banner-row"><span>${escapeHtml(state.project.name)} was moved or deleted. Its results stay here; to slice again, open the file from its new place.</span></div>`);
   }
-  box.hidden = disk !== "changed" && disk !== "missing";
+  box.className = "banner" + (disk === "missing" && !stale ? " bad" : "");
+  box.innerHTML = rows.join("");
+  box.hidden = !rows.length;
+  if ($("reload")) $("reload").onclick = async () => {
+    $("reload").disabled = true;
+    try { await api("reload", { method: "POST" }); location.reload(); }
+    catch (e) { $("reload").disabled = false; window.alert(e.message); }
+  };
+  if ($("stale-quit")) $("stale-quit").onclick = () => quitApp(state.waiting || 0);
 }
 
 function renderOlder(n) {
@@ -200,13 +205,35 @@ function renderOlder(n) {
   p.textContent = n ? `${n} run${n === 1 ? "" : "s"} of earlier versions of this file ${n === 1 ? "is" : "are"} hidden.` : "";
 }
 
+let otherState = "";
+function renderOtherVersion(note) {
+  // Runs another Bambu Studio measured: hidden, never compared with this version's slices
+  const box = $("runs-other");
+  const key = JSON.stringify(note);
+  if (key === otherState) return;
+  otherState = key;
+  box.hidden = !note;
+  if (!note) { box.innerHTML = ""; return; }
+  const n = note.n, s = n === 1 ? "" : "s";
+  const minutes = Math.max(1, Math.round(note.estimate_s / 60));
+  box.innerHTML = `${n} run${s} measured with Bambu Studio ${escapeHtml(note.versions.join(", "))} ${n === 1 ? "is" : "are"} hidden:
+    another version slices the same file to other times, so ${n === 1 ? "it isn't" : "they aren't"} compared with ${escapeHtml(note.installed)}.
+    <button type="button" class="link" id="remeasure">Re-measure ${n} run${s} with ${escapeHtml(note.installed)} (≈ ${minutes} min, estimate)</button>`;
+  $("remeasure").onclick = async () => {
+    $("remeasure").disabled = true;
+    try { await api("remeasure", { method: "POST" }); await poll(); }
+    catch (e) { $("remeasure").disabled = false; window.alert(e.message); }
+  };
+}
+
 async function poll() {
   try {
     const data = await api("runs");
     state.runs = data.runs;
     state.waiting = data.waiting;
-    renderBanner(data.disk);
+    renderBanner(data.disk, data.stale);
     renderOlder(data.older);
+    renderOtherVersion(data.other_version);
   } catch (e) {
     return;
   }

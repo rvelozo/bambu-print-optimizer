@@ -235,7 +235,8 @@ function renderResults(app) {
   box.querySelector(".d-progress .bar span").style.width = `${pct}%`;
   box.querySelector("#d-prog").textContent = `${s.counts.done} of ${s.total} sliced` +
     (s.counts.queued + s.counts.active ? `, about ${s.eta_s ? fmtTime(s.eta_s) : "a moment"} to go` : "") +
-    (s.counts.error ? `. ${s.counts.error} failed: ${esc(s.candidates.find((c) => c.status === "error")?.error || "")}` : "");
+    (s.counts.error ? `. ${s.counts.error} failed: ${esc(s.candidates.find((c) => c.status === "error")?.error || "")}` : "") +
+    (s.counts.other_version ? `. ${s.counts.other_version} measured with another Bambu Studio version, left out (re-measure them under Runs)` : "");
   const ysel = box.querySelector("#d-y");
   const yOpts = goalsAvail.filter((g) => g !== "time_s");
   if (ysel.options.length !== yOpts.length) {

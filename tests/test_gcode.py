@@ -1,10 +1,13 @@
 import gzip
+import hashlib
 import math
+import os
 import tempfile
 import unittest
 from pathlib import Path
 
 from slicer_optimizer import bambu, gcode, layers
+from . import check_time_model
 
 HEADER = """; HEADER_BLOCK_START
 ; total filament length [mm] : 10.0
@@ -98,6 +101,71 @@ class PlannerTest(unittest.TestCase):
         self.assertEqual(len(blob) % 4, 0)
 
 
+class ArcTest(unittest.TestCase):
+    """G2/G3 extrusion (arc fitting, on in Bambu's default process) recorded as chords of each arc."""
+
+    # a 10 mm radius outer wall loop as two half circles, counter-clockwise from (10, 0)
+    LOOP = ("M83\n; CHANGE_LAYER\n; Z_HEIGHT: 0.2\n; LAYER_HEIGHT: 0.2\n; FEATURE: Outer wall\n; LINE_WIDTH: 0.45\n"
+            "G1 X10 Y0 F6000\nG3 X-10 Y0 I-10 J0 E0.6\nG3 X10 Y0 I10 J0 E0.6\nG1 X10 Y1\n")
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def chords(self, a):
+        return [((a.x0[i], a.y0[i]), (a.x1[i], a.y1[i])) for i in range(len(a.x0))]
+
+    def test_arcs_are_chords_with_their_extrusion_and_time(self):
+        a = gcode.analyze(write(self.tmp.name, self.LOOP))
+        n = len(a.x0)
+        self.assertGreater(n, 20)                      # chords of the arc, not one per G2/G3
+        self.assertAlmostEqual(a.extruded_mm, 1.2, places=9)
+        self.assertAlmostEqual(sum(a.volume), 1.2 * math.pi * 0.875 ** 2, delta=1e-5)
+        segs = self.chords(a)
+        self.assertEqual(segs[0][0], (10.0, 0.0))
+        self.assertEqual(segs[-1][1], (10.0, 0.0))     # the loop closes exactly
+        self.assertTrue(all(segs[i][1] == segs[i + 1][0] for i in range(n - 1)))
+        for p, q in segs:
+            self.assertAlmostEqual(math.hypot(*q), 10, delta=1e-5)
+            mid = math.hypot((p[0] + q[0]) / 2, (p[1] + q[1]) / 2)
+            self.assertLessEqual(10 - mid, gcode.ARC_CHORD_MM + 1e-5)
+        first = n // 2                                 # both arcs are half circles: as many chords each
+        self.assertTrue(all(q[1] >= -1e-5 for _, q in segs[:first]))   # G3 from (10, 0) passes over (0, 10)
+        self.assertEqual(set(a.feat), {a.features.index("Outer wall")})
+        self.assertEqual({round(w, 4) for w in a.width}, {0.45})
+        self.assertEqual({round(h, 4) for h in a.height}, {0.2})
+        self.assertEqual(set(a.speed), {100.0})
+        self.assertEqual(set(a.layer), {1})
+        self.assertEqual((list(a.seam_x), list(a.seam_y)), ([10.0], [0.0]))
+        # each arc's block time, split evenly over its chords; nothing else extrudes
+        self.assertAlmostEqual(sum(a.time), a.moves_time[gcode.EXTRUDE], places=6)
+        self.assertAlmostEqual(min(a.time[:first]), max(a.time[:first]), places=9)
+        self.assertAlmostEqual(min(a.time[first:]), max(a.time[first:]), places=9)
+
+    def test_outline_closes_through_arcs(self):
+        a = gcode.analyze(write(self.tmp.name, self.LOOP))
+        expected = math.pi * 10 ** 2 + 2 * math.pi * 10 * 0.45 / 2   # inside the centre line, plus half a line width
+        self.assertAlmostEqual(layers.outline_areas(a)[1], expected, delta=0.001 * expected)
+        an, _ = layers.build(a)
+        self.assertIsNotNone(an["layers"][1]["outline_mm2"])
+        self.assertAlmostEqual(an["extruded_mm"], 1.2, places=3)
+
+    def test_g2_turns_clockwise_and_g3_counter_clockwise(self):
+        start = "M83\n; CHANGE_LAYER\n; FEATURE: Outer wall\n; LINE_WIDTH: 0.45\nG1 X10 Y0 F6000\n"
+        cw = gcode.analyze(write(self.tmp.name, start + "G2 X0 Y-10 I-10 J0 E0.3\n"))   # a quarter, below
+        ccw = gcode.analyze(write(self.tmp.name, start + "G3 X0 Y-10 I-10 J0 E0.3\n"))  # three quarters, over the top
+        length = lambda a: sum(math.dist(p, q) for p, q in self.chords(a))
+        self.assertAlmostEqual(length(cw), math.pi * 10 / 2, delta=0.01)
+        self.assertAlmostEqual(length(ccw), 3 * math.pi * 10 / 2, delta=0.01)
+        self.assertTrue(all(q[0] >= -1e-5 and q[1] <= 1e-5 for _, q in self.chords(cw)))
+        self.assertAlmostEqual(max(q[1] for _, q in self.chords(ccw)), 10, delta=0.01)
+        for a in (cw, ccw):
+            self.assertAlmostEqual(a.extruded_mm, 0.3, places=9)
+            self.assertEqual(self.chords(a)[-1][1], (0.0, -10.0))
+
+
 MULTI_HEADER = HEADER.replace("; total filament length [mm] : 10.0\n; filament: 1\n",
                               "; total filament length [mm] : 24332.61,1454.35,1599.20\n"
                               "; total filament weight [g] : 72.57,4.34,4.77\n; filament: 1,6,7\n").replace(
@@ -172,14 +240,10 @@ class MultiFilamentTest(unittest.TestCase):
         self.assertEqual(an["flow"]["near_cap_s"], 0)
 
 
-V7_SHA = "9c772856dc04c56a67e880d5"
-# custom-mv473g59-ge-circle-15cm.3mf: plates 1 and 2 print in 3 and 2 filaments (AMS changes and flushes)
-CIRCLE_SHA = "ebf17d74ce3dedbd73664f62"
-
-
-def _cached(plate, sha=V7_SHA):
-    folders = sorted((bambu.CACHE / "slices").glob(f"{sha}-p{plate}-*")) if (bambu.CACHE / "slices").exists() else []
-    return folders[0] if folders and (folders[0] / f"plate_{plate}.gcode.gz").exists() else None
+V7 = Path(os.environ.get("SLICER_OPT_V7", "/nonexistent/gaveta_painel_v7.3mf"))
+# a project whose plates 1 and 2 print in 3 and 2 filaments (AMS changes and flushes)
+CIRCLE = Path(os.environ.get("SLICER_OPT_CIRCLE", "/nonexistent/circle.3mf"))
+SLOW = os.environ.get("SLICER_OPT_SLOW") == "1"
 
 
 class MatchesBambuStudio(unittest.TestCase):
@@ -187,47 +251,49 @@ class MatchesBambuStudio(unittest.TestCase):
 
     Bambu Studio adds block times up in single precision; compared that way
     (bambu_total_s, time_by_feature(bambu=True)) the model matches it to within
-    0.004 % of the total and 0.03 % per feature on every plate measured. The
-    exact sums differ from Bambu's by up to 26 s (v7 panel outer walls).
+    0.004 % of the total and 0.03 % per feature on every plate measured, with
+    02.08.04.57 and 02.08.02.61. The exact sums differ from Bambu's by up to 26 s
+    (v7 panel outer walls). Slices come from the installed Bambu Studio.
     """
 
-    def check(self, plate, sha=V7_SHA, single_filament=True):
-        import json
-        folder = _cached(plate, sha)
-        if folder is None:
-            self.skipTest("slices not in the cache (run the integration tests or open the project in the app first)")
-        entry = json.loads((folder / "result.json").read_text())["sliced_plates"][0]
-        a = gcode.analyze(folder / f"plate_{plate}.gcode.gz")
-        self.assertAlmostEqual(a.bambu_total_s, entry["total_predication"], delta=0.00005 * entry["total_predication"])
-        self.assertAlmostEqual(a.bambu_model_s, entry["main_predication"], delta=0.00005 * entry["main_predication"])
-        ours = a.time_by_feature(bambu=True)
-        for name, t in entry["feature_type_times"].items():
-            if t >= 1:
-                self.assertAlmostEqual(ours.get(name, 0.0), t, delta=max(0.05, 0.0003 * t), msg=name)
-        if single_filament:  # with several filaments the header also counts flushed filament
-            self.assertAlmostEqual(a.extruded_mm, a.header["filament_mm"], delta=0.02)
-        return a, entry
+    def check(self, project, plate, single_filament=True, slow=False):
+        if not (bambu.cli_path().exists() and project.exists()):
+            self.skipTest(f"needs Bambu Studio and {project.name}")
+        data = project.read_bytes()
+        folder = bambu.CACHE / "slices" / f"{hashlib.sha256(data).hexdigest()[:24]}-p{plate}-{bambu.studio_version()}"
+        if slow and not SLOW and not (folder / "result.json").exists():
+            self.skipTest("set SLICER_OPT_SLOW=1 to slice the panel")
+        return check_time_model(self, bambu.slice_bytes(data, plate).folder, plate, single_filament)
 
     def test_lid(self):
-        self.check(1)
+        self.check(V7, 1)
 
     def test_rails(self):
-        self.check(2)
+        self.check(V7, 2)
 
     def test_panel(self):
-        a, entry = self.check(3)
+        a, entry = self.check(V7, 3, slow=True)
         # the exact sum is larger: Bambu's single-precision sums drop part of the tiny grid moves
         self.assertGreater(a.time_by_feature()["Outer wall"] - entry["feature_type_times"]["Outer wall"], 20)
 
     def test_three_filaments(self):
-        a, entry = self.check(1, CIRCLE_SHA, single_filament=False)
+        a, entry = self.check(CIRCLE, 1, single_filament=False)
         self.assertEqual(a.header["filament"], "1,6,7")
         self.assertEqual(len(a.header["filament_mm_each"]), 3)
 
     def test_two_filaments_with_flushes(self):
         # each change: 26 s load + 31 s unload, 116.41 mm virtual flush at F299 and SYNC T10
-        a, entry = self.check(2, CIRCLE_SHA, single_filament=False)
+        a, entry = self.check(CIRCLE, 2, single_filament=False)
         self.assertAlmostEqual(a.time_by_feature(bambu=True)["Flush"], entry["feature_type_times"]["Flush"], delta=0.05)
+
+    def test_arcs_are_in_the_toolpaths(self):
+        # arc fitting is on in this project: 5427 of plate 1's 27385 mm of filament go into G2/G3 moves
+        if not (bambu.cli_path().exists() and CIRCLE.exists()):
+            self.skipTest(f"needs Bambu Studio and {CIRCLE.name}")
+        a = gcode.analyze(bambu.slice_bytes(CIRCLE.read_bytes(), 1).folder / "plate_1.gcode.gz")
+        self.assertAlmostEqual(a.extruded_mm, a.header["filament_mm"], delta=0.02)  # no flushed filament on plate 1
+        outlines = layers.outline_areas(a)
+        self.assertEqual([k for k in set(a.layer) if outlines[k] is None], [])
 
 
 if __name__ == "__main__":

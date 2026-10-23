@@ -1,4 +1,4 @@
-import { call, enableDrop, escapeHtml, openPath, pickProject, projectUrl, quitApp, tildePath } from "./opener.js";
+import { call, enableDrop, escapeHtml, openPath, pickProject, projectUrl, quitApp, STALE_NOTICE, tildePath } from "./opener.js";
 
 const $ = (id) => document.getElementById(id);
 let data = { projects: [], waiting: 0, home: "" };
@@ -69,7 +69,16 @@ async function refresh() {
     ? `Measures Bambu Studio settings by slicing them, with Bambu Studio ${data.bambu_studio}.`
     : `Bambu Studio wasn't found at ${data.bambu_cli}, so nothing can be sliced: ${data.setup_hint}.`;
   $("pick").hidden = !data.dialogs;  // the native Open dialog is macOS only; paste or drop elsewhere
+  renderBanner();
   render();
+}
+
+function renderBanner() {
+  const box = $("banner");
+  if (box.hidden === !data.stale) return;
+  box.innerHTML = data.stale ? STALE_NOTICE : "";
+  box.hidden = !data.stale;
+  if (data.stale) $("stale-quit").onclick = () => quitApp(data.waiting);
 }
 
 $("pick").onclick = async () => {

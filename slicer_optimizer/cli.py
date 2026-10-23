@@ -229,9 +229,9 @@ def cmd_analyze(args) -> int:
         an = layers.load_or_build(res.folder, plate)
         print(f"Plate {plate} · {_plate_title(pr, plate)}")
         ours = an["bambu_total_s"]  # added up in single precision, as Bambu Studio does
-        print(f"  Bambu Studio {fmt.dur(res.total_s)} · this tool {fmt.dur(ours)} "
+        print(f"  Bambu Studio {res.version}: {fmt.dur(res.total_s)} · this tool {fmt.dur(ours)} "
               f"({100 * (ours - res.total_s) / res.total_s:+.3f}%; exact sum {fmt.dur(an['total_s'])})")
-        rows = [["Feature", "Bambu Studio", "This tool", "Difference"]]
+        rows = [["Feature", f"Bambu Studio {res.version}", "This tool", "Difference"]]
         for k, v in sorted(res.feature_s.items(), key=lambda kv: -kv[1]):
             if v < 0.5:
                 continue
@@ -308,7 +308,7 @@ def cmd_log(args) -> int:
     res = bambu.slice_file(pr.path, args.plate)
     an = layers.load_or_build(res.folder, args.plate)
     item = _print_log(pr).add({
-        "plate": args.plate, "label": "Current settings", "sha": res.sha256,
+        "plate": args.plate, "label": "Current settings", "sha": res.sha256, "bambu_studio": res.version,
         "printer": pr.print_settings.get("printer_settings_id"), "filament": an["filament"].get("name"),
         "predicted_s": res.total_s, "predicted_g": res.grams, "actual_s": args.time, "actual_g": args.weight,
         "outcome": args.outcome, "issues": args.issue or [], "note": args.note or "",
@@ -364,13 +364,72 @@ def cmd_open(args) -> int:
 
 # ---- cache ---------------------------------------------------------------------
 
+def _stale_app() -> str | None:
+    """Why pruning now would hurt the app that's running, if it would: code older than this
+    still lists runs of other Bambu Studio versions, and slices them again once their folders go."""
+    from .launcher import health
+    from .server import code_fingerprint, running_instance
+    other = running_instance()
+    if not other or not other.get("port"):
+        return None
+    info = health(f"http://127.0.0.1:{other['port']}") or {}
+    if info.get("code") == code_fingerprint():
+        return None
+    return (f"the app running on port {other['port']} is older than this code and still shows runs of other "
+            "Bambu Studio versions; quit it first (slicer-opt open restarts it when it's idle)")
+
+
 def cmd_cache(args) -> int:
+    from . import paths
+    from .server import referenced_slices
     if args.clear:
         bambu.clear_cache()
         print("Cache cleared.")
         return 0
-    n, size = bambu.cache_size()
-    print(f"{n} cached slices, {size / 1e6:.1f} MB in {bambu.CACHE / 'slices'}")
+    installed = paths.studio_version()
+    entries = bambu.cache_entries()
+    used = referenced_slices()
+    if args.prune or args.dry_run:
+        plan = bambu.prune_plan(entries, used, installed, args.days)
+        if not plan:
+            print("Nothing to prune.")
+            return 0
+        why = {}
+        for e, reason in plan:
+            n, size = why.get(reason, (0, 0))
+            why[reason] = (n + 1, size + e["bytes"])
+        total = sum(e["bytes"] for e, _ in plan)
+        if args.dry_run:
+            print(f"--prune would remove {len(plan)} folders, {fmt.size(total)}:")
+        else:
+            if (problem := _stale_app()) is not None:
+                raise ProjectError(problem)
+            total = bambu.remove_entries(plan)
+            print(f"Removed {len(plan)} folders, {fmt.size(total)}:")
+        for reason, (n, size) in why.items():
+            print(f"  {n} {reason} ({fmt.size(size)})")
+        return 0
+    slices = [e for e in entries if not e["work"]]
+    work = [e for e in entries if e["work"]]
+    print(f"Slice cache: {bambu.CACHE / 'slices'}")
+    if not entries:
+        print("  empty")
+        return 0
+    rows = [["Bambu Studio", "Slices", "Size", "Used by runs", "Not used"]]
+    for v in sorted({e["version"] or "unknown" for e in slices}, key=lambda v: (v != installed, v)):
+        mine = [e for e in slices if (e["version"] or "unknown") == v]
+        on = [e for e in mine if e["name"] in used]
+        off = [e for e in mine if e["name"] not in used]
+        rows.append([v + (" (installed)" if v == installed else ""), str(len(mine)),
+                     fmt.size(sum(e["bytes"] for e in mine)),
+                     f"{len(on)}, {fmt.size(sum(e['bytes'] for e in on))}",
+                     f"{len(off)}, {fmt.size(sum(e['bytes'] for e in off))}"])
+    print(fmt.table(rows, right={1, 2, 3, 4}))
+    if work:
+        print(f"  Work folders of stopped slices: {len(work)}, {fmt.size(sum(e['bytes'] for e in work))}")
+    print(f"  Total {fmt.size(sum(e['bytes'] for e in entries))}. --prune removes slices of other Bambu Studio "
+          f"versions, unused slices older than {args.days:g} days and work folders older than an hour "
+          "(--dry-run lists them).")
     return 0
 
 
@@ -461,8 +520,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("project")
     p.set_defaults(func=cmd_prints)
 
-    p = sub.add_parser("cache", help="show or clear the slice cache")
-    p.add_argument("--clear", action="store_true")
+    p = sub.add_parser("cache", help="size of the slice cache per Bambu Studio version; prune or clear it")
+    p.add_argument("--prune", action="store_true",
+                   help="remove other Bambu Studio versions' slices, unused old slices and leftover work folders")
+    p.add_argument("--dry-run", action="store_true", help="list what --prune would remove")
+    p.add_argument("--days", type=float, default=30, help="unused slices older than this are pruned (default 30)")
+    p.add_argument("--clear", action="store_true", help="remove every cached slice")
     p.set_defaults(func=cmd_cache)
     return ap
 

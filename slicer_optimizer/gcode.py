@@ -28,6 +28,7 @@ from pathlib import Path
 QUEUE = 64             # TimeProcessor::Planner::queue_size
 REFRESH = 4 * QUEUE    # TimeProcessor::Planner::refresh_threshold
 MIN_PREV_FEED = 1e-4   # PREVIOUS_FEEDRATE_THRESHOLD
+ARC_CHORD_MM = 0.005   # an extruding G2/G3 is recorded as chords that stay this close to the arc
 
 # Move types (EMoveType subset).
 EXTRUDE, TRAVEL, WIPE, RETRACT, UNRETRACT, TOOLCHANGE = range(6)
@@ -43,7 +44,7 @@ KNOWN_ROLES = {"Inner wall", "Outer wall", "Overhang wall", "Sparse infill", "In
 
 class _Block:
     __slots__ = ("dist", "accel", "cruise", "entry", "max_entry", "safe", "nominal", "recalc",
-                 "acc_until", "dec_after", "cr", "role", "layer", "mtype", "prepare", "seg")
+                 "acc_until", "dec_after", "cr", "role", "layer", "mtype", "prepare", "seg", "nseg")
 
     def __init__(self):
         self.dist = self.accel = self.cruise = self.entry = self.max_entry = self.safe = 0.0
@@ -52,7 +53,8 @@ class _Block:
         self.role = 0
         self.layer = 1
         self.mtype = TOOLCHANGE
-        self.seg = -1
+        self.seg = -1   # its first segment, if recorded
+        self.nseg = 1   # segments from seg on (an arc's chords, all the same length)
 
 
 def _trapezoid(b: _Block, entry: float, exit_: float) -> None:
@@ -355,7 +357,12 @@ def analyze(path: str | Path) -> Analysis:
                 res.prepare_s += t
             if b.seg >= 0:
                 if b.mtype == EXTRUDE:
-                    seg_time[b.seg] += move_t
+                    if b.nseg == 1:
+                        seg_time[b.seg] += move_t
+                    else:
+                        share = move_t / b.nseg
+                        for k in range(b.seg, b.seg + b.nseg):
+                            seg_time[k] += share
                 else:
                     tr_time[b.seg] += move_t
         pending = merged[idx:]
@@ -509,14 +516,20 @@ def analyze(path: str | Path) -> Analysis:
         push(b)
 
     def arc(ex, ey, ez, ee, ci, cj, ccw: bool, p_mode: bool) -> None:
-        """process_G2_G3: one block along the arc, tangents as entry/exit directions."""
-        nonlocal sx, sy, sz, se, c_feed, c_safe, p_feed, p_safe, p_exit
+        """process_G2_G3: one block along the arc, tangents as entry/exit directions.
+
+        An extruding arc is also recorded as equal chords within ARC_CHORD_MM of it,
+        each with the arc's feature, width, height, layer and speed and an equal share
+        of its extrusion; calculate_time splits the block's time over them.
+        """
+        nonlocal sx, sy, sz, se, c_feed, c_safe, p_feed, p_safe, p_exit, seam_pending
         cx, cy = sx + ci, sy + cj
         radius = math.hypot(sx - cx, sy - cy)
+        a0 = math.atan2(sy - cy, sx - cx)
         if p_mode:
+            sweep = 2 * math.pi
             length = 2 * math.pi * radius
         else:
-            a0 = math.atan2(sy - cy, sx - cx)
             a1 = math.atan2(ey - cy, ex - cx)
             sweep = (a1 - a0) if ccw else (a0 - a1)
             while sweep < 0:
@@ -540,6 +553,41 @@ def analyze(path: str | Path) -> Analysis:
         mtype = TRAVEL if de == 0 else EXTRUDE
         dist = math.sqrt(length * length + dz * dz)
         inv = 1.0 / dist
+
+        seg, nseg = -1, 1
+        extruding = de > 0 and not wiping and length > 0   # what g1() records as EXTRUDE
+        if extruding and feat == outer_wall:
+            if seam_pending:
+                res.seam_x.append(sx); res.seam_y.append(sy); res.seam_layer.append(min(layer_id, 65535))
+            seam_pending = False
+        elif not extruding:
+            seam_pending = True
+        if extruding:
+            step = min(math.pi / 2, 2 * math.acos(max(-1.0, 1.0 - ARC_CHORD_MM / radius)))
+            nseg = max(1, math.ceil(sweep / step))
+            seg = len(res.x0)
+            vol = de * fil_area
+            flow = vol * feedrate * inv
+            vol /= nseg
+            turn = sweep / nseg if ccw else -sweep / nseg
+            px, py = sx, sy
+            for k in range(1, nseg + 1):
+                if k == nseg:
+                    qx, qy = ex, ey   # exactly, so the next move's segments chain on
+                else:
+                    ang = a0 + turn * k
+                    qx, qy = cx + radius * math.cos(ang), cy + radius * math.sin(ang)
+                res.x0.append(px); res.y0.append(py); res.x1.append(qx); res.y1.append(qy)
+                res.width.append(width); res.height.append(height)
+                res.volume.append(vol)
+                res.speed.append(feedrate)
+                res.flow.append(flow)
+                res.time.append(0.0)
+                res.feat.append(feat)
+                res.layer.append(min(layer_id, 65535))
+                px, py = qx, qy
+            res.extruded_mm += de
+
         f = (min_travel if feedrate < min_travel else feedrate) if mtype == TRAVEL else \
             (min_extruding if feedrate < min_extruding else feedrate)
         lim = math.sqrt(accel * radius) / (length * inv) if length > 0 else f
@@ -586,6 +634,7 @@ def analyze(path: str | Path) -> Analysis:
         b.layer = layer_id
         b.mtype = mtype
         b.prepare = prepare
+        b.seg, b.nseg = seg, nseg
         _trapezoid(b, b.entry, safe)
         c_feed, c_safe = f, safe
         c_axis[:] = axis

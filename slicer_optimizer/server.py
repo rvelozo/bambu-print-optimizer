@@ -42,9 +42,10 @@ from .prints import ISSUES, OUTCOMES, PrintLog
 from .project3mf import Change, Project, ProjectError
 from .trial import PlannedChange, Trial, save_variant
 
-METRICS_VERSION = 11  # bump to recompute stored run metrics (from the cache) on startup
+METRICS_VERSION = 12  # bump to recompute stored run metrics (from each run's own cached slice) on startup
 DATA = paths.data_dir()
-WEB = Path(__file__).parent / "web"
+PACKAGE = Path(__file__).parent
+WEB = PACKAGE / "web"
 MAX_UPLOAD = 1 << 30
 PENDING = ("queued", "slicing", "analysing")
 
@@ -69,6 +70,31 @@ def _sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def code_fingerprint() -> str:
+    """A hash of the app's code on disk (its *.py and *.json files), which every edit, commit or
+    update changes. The pages (web/) are read from disk on each request, so they don't count."""
+    h = hashlib.sha256()
+    for f in sorted(PACKAGE.glob("*.py")) + sorted(PACKAGE.glob("*.json")):
+        try:
+            h.update(f.name.encode() + b"\0" + f.read_bytes() + b"\0")
+        except OSError:  # removed while being read: the next look sees the new set
+            pass
+    return h.hexdigest()[:16]
+
+
+CODE = code_fingerprint()  # the code this process runs; /api/health reports it, the launcher compares
+
+
+def stale_code() -> bool:
+    """The code on disk changed since this process started (an update, a commit, an edit)."""
+    return code_fingerprint() != CODE
+
+
+def studio_of(run: dict) -> str | None:
+    """The Bambu Studio version that measured a run: recorded on the run, or its cache folder's suffix."""
+    return run.get("bambu_studio") or bambu.version_of_folder(run.get("folder"))
+
+
 class Runs:
     """Persisted runs of one project file. A run is one slice of one plate of one version of the file."""
 
@@ -79,6 +105,7 @@ class Runs:
         self.lock = threading.RLock()
         self.runs: dict[str, dict] = {}
         self.source_sha: str | None = None  # the version that's loaded (App.load sets it)
+        self.studio: str | None = None      # the installed Bambu Studio (App.load and App.sync_version set it)
         if self.file.exists():
             for r in json.loads(self.file.read_text()).get("runs", []):
                 if r.get("status") not in ("done", "error", "cancelled"):
@@ -93,15 +120,27 @@ class Runs:
             tmp.write_text(json.dumps({"runs": list(self.runs.values())}, indent=1))
             tmp.replace(self.file)
 
+    def measured_now(self, run: dict) -> bool:
+        """Whether a run's numbers compare with new slices: it isn't done yet, or the installed Bambu
+        Studio sliced it. Another version slices the same bytes to other times (02.08.04.57 vs
+        02.08.02.61: −16 s on the v7 rails), so mixing them would credit a setting with the difference."""
+        return run.get("status") != "done" or self.studio is None or studio_of(run) in (None, self.studio)
+
     def current(self) -> list[dict]:
-        """Runs of the loaded version of the file, oldest first."""
+        """Runs of the loaded version of the file, measured with the installed Bambu Studio, oldest first."""
         with self.lock:
-            return sorted((r for r in self.runs.values() if r["source_sha"] == self.source_sha),
+            return sorted((r for r in self.runs.values() if r["source_sha"] == self.source_sha and self.measured_now(r)),
                           key=lambda r: r["created"])
 
     def older(self) -> int:
         with self.lock:
             return sum(1 for r in self.runs.values() if r["source_sha"] != self.source_sha)
+
+    def other_version(self) -> list[dict]:
+        """Done runs of the loaded file measured with another Bambu Studio: hidden until re-measured."""
+        with self.lock:
+            return sorted((r for r in self.runs.values() if r["source_sha"] == self.source_sha and not self.measured_now(r)),
+                          key=lambda r: r["created"])
 
     def find(self, plate: int, changes: list[dict]) -> dict | None:
         key = _changes_key(changes)
@@ -220,6 +259,7 @@ class App:
             self.sections.clear()
             with self.runs.lock:
                 self.runs.source_sha = sha
+                self.runs.studio = paths.studio_version()
                 for r in self.runs.runs.values():
                     if r["source_sha"] != sha and r["status"] == "queued":
                         r["status"] = "cancelled"
@@ -228,12 +268,49 @@ class App:
         for plate in project.plates:
             if plate.object_ids:  # an empty plate has nothing to slice
                 self.runs.add(plate.index, [], "Current settings", "baseline")
-        for r in self.runs.current():
-            stale = r["status"] == "done" and (not self._folder_ok(r) or r.get("metrics", {}).get("v") != METRICS_VERSION)
+        with self.runs.lock:
+            mine = sorted((r for r in self.runs.runs.values() if r["source_sha"] == sha), key=lambda r: r["created"])
+        for r in mine:
             if r["status"] == "queued":
                 self.enqueue(r["id"], 1 if r.get("kind") == "search" else 0)
-            elif stale:  # recomputed from the cache after an update; your new trials go first
+            elif r["status"] != "done":
+                continue
+            elif not self.runs.measured_now(r):
+                # Another Bambu Studio measured it. Only the current settings are sliced again on their
+                # own (every comparison needs them); the rest wait behind the page's "Re-measure" note.
+                if not r["changes"]:
+                    self.enqueue(r["id"], 0)
+            elif not self._folder_ok(r) or r.get("metrics", {}).get("v") != METRICS_VERSION:
+                # Metrics recomputed from the run's own slice after an update (sliced again only if the
+                # cache lost it); your new trials go first.
                 self.enqueue(r["id"], 2)
+
+    def sync_version(self) -> None:
+        """Notice Bambu Studio updated (or downgraded) while the app runs: slice the current settings again."""
+        v = paths.studio_version()
+        with self.runs.lock:
+            if v == self.runs.studio:
+                return
+            self.runs.studio = v
+            again = [r for r in self.runs.runs.values()
+                     if r["source_sha"] == self.runs.source_sha and not r["changes"] and not self.runs.measured_now(r)]
+        for r in again:
+            self.enqueue(r["id"], 0)
+
+    def remeasure(self) -> int:
+        """Slice every run hidden for another Bambu Studio version again, after your trials and searches."""
+        runs = self.runs.other_version()
+        for r in runs:
+            self.enqueue(r["id"], 2)
+        return len(runs)
+
+    def needs_slice(self, run: dict) -> bool:
+        """Asked for again: not measured (yet, or it failed), or measured with another Bambu Studio."""
+        return run["status"] in ("queued", "error", "cancelled") or not self.runs.measured_now(run)
+
+    def usable(self, run: dict | None) -> bool:
+        """Done, with numbers from the installed Bambu Studio: safe to compare with other runs."""
+        return run is not None and run.get("status") == "done" and self.runs.measured_now(run)
 
     def disk_state(self) -> str:
         """'same', 'changed' (the file on disk differs from what's loaded) or 'missing'."""
@@ -255,6 +332,15 @@ class App:
         folder = run.get("folder")
         return bool(folder) and (Path(folder) / "result.json").exists()
 
+    def _own_slice(self, run: dict) -> bambu.SliceResult | None:
+        """The run's own slice, when only its metrics need recomputing: in its cache folder and from the
+        installed Bambu Studio (or none is installed to slice with). Read, never sliced again."""
+        folder = run.get("folder")
+        installed = paths.studio_version()
+        if not folder or (installed is not None and bambu.version_of_folder(folder) != installed):
+            return None
+        return bambu.load_result(folder, run["plate"])
+
     def enqueue(self, run_id: str, priority: int = 0) -> None:
         self.runs.update(run_id, status="queued")
         self.hub.worker.put(self.id, run_id, priority)
@@ -272,16 +358,20 @@ class App:
         if run["source_sha"] != sha:
             self.runs.update(run_id, status="cancelled", error="the file changed before this was sliced")
             return
-        data = project.build(self.changes_of(run)) if run["changes"] else project.source_bytes()
-        self.runs.update(run_id, status="slicing", started=time.time(), error=None, trace=None)
-        res = bambu.slice_bytes(data, run["plate"], repeats=2 if run["kind"] == "baseline" else 1)
-        if run_id not in self.runs.runs:
-            return  # removed while slicing: the slice stays in the cache, nothing to analyse
-        self.runs.update(run_id, status="analysing")
+        res = self._own_slice(run)
+        if res is not None:  # new metrics for a slice that's already measured: no building, no slicing
+            self.runs.update(run_id, status="analysing", started=time.time(), error=None, trace=None)
+        else:
+            data = project.build(self.changes_of(run)) if run["changes"] else project.source_bytes()
+            self.runs.update(run_id, status="slicing", started=time.time(), error=None, trace=None)
+            res = bambu.slice_bytes(data, run["plate"], repeats=2 if run["kind"] == "baseline" else 1)
+            if run_id not in self.runs.runs:
+                return  # removed while slicing: the slice stays in the cache, nothing to analyse
+            self.runs.update(run_id, status="analysing")
         t0 = time.monotonic()
         analysis = layers.load_or_build(res.folder, run["plate"])
         analysis_s = time.monotonic() - t0
-        self.runs.update(run_id, status="done", folder=str(res.folder), sha=res.sha256, metrics={
+        self.runs.update(run_id, status="done", folder=str(res.folder), sha=res.sha256, bambu_studio=res.version, metrics={
             "v": METRICS_VERSION,
             "total_s": res.total_s, "model_s": res.model_s, "grams": res.grams,
             "support_s": round(res.support_s, 2), "noise_s": res.noise_s, "samples": res.samples,
@@ -317,11 +407,27 @@ class App:
                 "modified": pr.modified_vs_system(), "disk": self.disk_state()}
 
     def runs_view(self) -> dict:
+        self.sync_version()
         bases = self.baselines()
         runs = [self.run_view(r, bases.get(r["plate"])) for r in self.runs.current()]
         current = self.hub.worker.current
-        return {"runs": runs, "older": self.runs.older(), "waiting": self.hub.waiting(),
-                "active": current[1] if current and current[0] == self.id else None, "disk": self.disk_state()}
+        return {"runs": runs, "older": self.runs.older(), "other_version": self.other_version_note(),
+                "waiting": self.hub.waiting(), "active": current[1] if current and current[0] == self.id else None,
+                "disk": self.disk_state(), "stale": stale_code()}
+
+    def other_version_note(self) -> dict | None:
+        """The runs hidden because another Bambu Studio measured them, and what re-measuring would take.
+        The time is an estimate: what slicing and reading them took then (with that version)."""
+        runs = self.runs.other_version()
+        if not runs:
+            return None
+        est = 0.0
+        for r in runs:
+            m = r.get("metrics") or {}
+            wall = m.get("wall_s") or 0.0
+            est += wall + (m["analysis_s"] if m.get("analysis_s") is not None else wall)
+        return {"n": len(runs), "versions": sorted({studio_of(r) or "unknown" for r in runs}),
+                "installed": self.runs.studio, "estimate_s": round(est)}
 
     def keys(self, q: str, plate: int | None) -> list[dict]:
         pr = self.project
@@ -345,6 +451,7 @@ class App:
 
     def run_view(self, run: dict, base: dict | None = None) -> dict:
         view = {k: v for k, v in run.items() if k not in ("trace",)}
+        view["bambu_studio"] = studio_of(run)
         view["goals"] = self.goals_of(run, base)
         if self.hub.worker.current == (self.id, run["id"]):
             view["active"] = True
@@ -354,17 +461,20 @@ class App:
         """The current settings' run of each plate, for scoring many runs against it."""
         with self.runs.lock:
             return {r["plate"]: r for r in self.runs.runs.values()
-                    if not r["changes"] and r["source_sha"] == self.runs.source_sha}
+                    if not r["changes"] and r["source_sha"] == self.runs.source_sha and self.runs.measured_now(r)}
 
     def quality_of(self, run: dict, base: dict | None = None) -> dict | None:
         """The run's quality aspects scored against the plate's current settings (quality.score)."""
         base = base if base is not None else self.baseline(run["plate"])
+        if not (self.usable(run) and self.usable(base)):
+            return None  # never across Bambu Studio versions, nor against numbers being replaced
         return quality.score((run.get("metrics") or {}).get("quality"), ((base or {}).get("metrics") or {}).get("quality"))
 
     def goals_of(self, run: dict, base: dict | None = None) -> dict | None:
-        """The run's goals, with quality relative to the plate's current settings (100 = as good as now)."""
+        """The run's goals, with quality relative to the plate's current settings (100 = as good as now).
+        None until it's done, and for runs measured with another Bambu Studio."""
         goals = run.get("goals")
-        if goals is None:
+        if goals is None or not self.usable(run):
             return None
         s = self.quality_of(run, base)
         return {**goals, "quality": s["index"] if s else None, "quality_worst": s["worst"] if s else None}
@@ -380,6 +490,9 @@ class App:
             raise ProjectError("this run has no changes to save")
         if run["source_sha"] != self.runs.source_sha:
             raise ProjectError("this run is from an earlier version of the file")
+        if not self.runs.measured_now(run):
+            raise ProjectError(f"this run was measured with Bambu Studio {studio_of(run)}; "
+                               f"re-measure it with {self.runs.studio} first")
         dest_path = Path(os.path.expanduser(dest))
         if dest_path.suffix.lower() != ".3mf":
             dest_path = dest_path.with_name(dest_path.name + ".3mf")
@@ -398,7 +511,9 @@ class App:
         return {"saved": str(path), "provenance": str(prov), "baseline_run": base["id"] if base else None}
 
     def baseline(self, plate: int) -> dict | None:
-        return self.runs.find(plate, [])
+        """The plate's current-settings run; None while it only has another Bambu Studio's numbers."""
+        run = self.runs.find(plate, [])
+        return run if run is None or self.runs.measured_now(run) else None
 
     def thumbnail(self, plate: int, small: bool) -> bytes | None:
         data = self.project.source_bytes()
@@ -416,6 +531,7 @@ class App:
             raise ProjectError("that run hasn't been sliced yet")
         m = run["metrics"]
         return self.prints.add({**body, "plate": run["plate"], "label": run["label"], "sha": run.get("sha"),
+                                "bambu_studio": studio_of(run),
                                 "printer": self.project.print_settings.get("printer_settings_id"),
                                 "filament": m.get("filament"), "predicted_s": m["total_s"], "predicted_g": m["grams"]})
 
@@ -514,6 +630,7 @@ class Hub:
         while not self.stopping:
             for app in list(self.apps.values()):
                 try:
+                    app.sync_version()
                     app.optimizations.tick()
                 except Exception:  # a broken optimization must not stop the others
                     traceback.print_exc()
@@ -799,7 +916,10 @@ class Handler(BaseHTTPRequestHandler):
         route = parts[1:]
 
         if route == ["health"] and method == "GET":
-            return self._json({"app": "slicer-optimizer", "version": __version__, "pid": os.getpid()})
+            # code: what the launcher compares with the code on disk; busy: slices waiting or running,
+            # which a restart would stop (they start again from zero)
+            return self._json({"app": "slicer-optimizer", "version": __version__, "pid": os.getpid(),
+                               "code": CODE, "busy": hub.waiting()})
         if route == ["quit"] and method == "POST":
             self._json({"quitting": True, "stopped_waiting": hub.waiting()})
             if hub.quit:
@@ -820,7 +940,7 @@ class Handler(BaseHTTPRequestHandler):
                 studio = None
             return self._json({"projects": hub.recent(), "waiting": hub.waiting(), "home": str(Path.home()),
                                "bambu_studio": studio, "bambu_cli": str(bambu.cli_path()),
-                               "setup_hint": paths.setup_hint(), "dialogs": paths.MAC})
+                               "setup_hint": paths.setup_hint(), "dialogs": paths.MAC, "stale": stale_code()})
         if not route and method == "POST":
             app = hub.open(str(self._body().get("path") or ""))
             return self._json({"id": app.id, "name": app.path.name})
@@ -854,6 +974,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(app.keys(qs.get("q", ""), int(qs["plate"]) if qs.get("plate") else None))
         if route == ["runs"] and method == "GET":
             return self._json(app.runs_view())
+        if route == ["remeasure"] and method == "POST":
+            app.remeasure()
+            return self._json(app.runs_view())
         if route == ["runs"] and method == "POST":
             body = self._body()
             plate = int(body["plate"])
@@ -878,7 +1001,7 @@ class Handler(BaseHTTPRequestHandler):
             run = app.runs.add(plate, changes, body.get("label"), "trial" if changes else "baseline")
             if run.get("kind") == "search" and not run.get("pinned"):
                 app.runs.update(run["id"], pinned=True)  # a search already sliced it: show it, you asked for it
-            if run["status"] in ("queued", "error", "cancelled"):
+            if app.needs_slice(run):
                 app.enqueue(run["id"])
             return self._json(app.run_view(run))
         if len(route) >= 2 and route[0] == "runs":
@@ -1009,6 +1132,20 @@ def running_instance() -> dict | None:
     finally:
         os.close(fd)
     return None  # nobody holds the lock: a stale file from an app that stopped
+
+
+def referenced_slices() -> set[str]:
+    """Names of the cache folders that runs point at, over every project in the data folder
+    (runs of earlier file versions and of other Bambu Studio versions included)."""
+    names = set()
+    root = DATA / "projects"
+    for f in root.glob("*/runs.json") if root.exists() else []:
+        try:
+            runs = json.loads(f.read_text()).get("runs", [])
+        except (OSError, ValueError):
+            continue
+        names.update(Path(r["folder"]).name for r in runs if r.get("folder"))
+    return names
 
 
 def _take_lock(port: int):

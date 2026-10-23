@@ -28,6 +28,15 @@ def grams_delta(d: float) -> str:
     return f"{MINUS if d < 0 else '+'}{abs(d):.2f} g"
 
 
+def size(n: float) -> str:
+    """Bytes as MB or GB (decimal, like Finder)."""
+    if n >= 1e9:
+        return f"{n / 1e9:.2f} GB"
+    if n >= 1e6:
+        return f"{n / 1e6:.1f} MB"
+    return f"{n / 1e3:.0f} KB"
+
+
 def pct(part: float, whole: float) -> str:
     return f"{100 * part / whole:.0f}%" if whole else "-"
 

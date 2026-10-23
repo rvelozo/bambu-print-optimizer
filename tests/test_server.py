@@ -13,11 +13,13 @@ import time
 import unittest
 import urllib.request
 from pathlib import Path
+from unittest import mock
 
-from slicer_optimizer import bambu
-from . import MEASURED_WITH, measured_with_this_bambu
+from slicer_optimizer import bambu, paths
+from . import check_time_model
 
 V7 = Path(os.environ.get("SLICER_OPT_V7", "/nonexistent/gaveta_painel_v7.3mf"))
+SLOW = os.environ.get("SLICER_OPT_SLOW") == "1"
 
 
 class Http(unittest.TestCase):
@@ -115,6 +117,43 @@ class Http(unittest.TestCase):
         self.assertEqual(status, 400)
         self.assertIn("pick a .3mf file", res["error"])
 
+    def test_health_says_which_code_runs_and_how_busy_it_is(self):
+        from .fixtures import make_project
+        self.serve()
+        status, health = self.request("GET", "/api/health")
+        self.assertEqual((health["code"], health["busy"]), (self.server.CODE, 0))
+        self.hub.open(make_project(Path(self.data.name) / "part.3mf"))  # two plates' current settings queued
+        self.assertEqual(self.request("GET", "/api/health")[1]["busy"], 2)
+
+    def test_pages_hear_when_the_code_changed_on_disk(self):
+        # The launcher only checks when it's run; the pages poll the runs and the projects
+        from .fixtures import make_project
+        self.serve()
+        app = self.hub.open(make_project(Path(self.data.name) / "part.3mf"))
+        self.assertFalse(self.request("GET", "/api/projects")[1]["stale"])
+        self.assertFalse(app.runs_view()["stale"])
+        t0 = time.perf_counter()
+        for _ in range(20):
+            self.server.code_fingerprint()
+        self.assertLess((time.perf_counter() - t0) / 20, 0.02)  # about 1 ms: fine on every poll
+        with mock.patch.object(self.server, "CODE", "0" * 16):  # as if it started before an update
+            self.assertTrue(self.request("GET", "/api/projects")[1]["stale"])
+            self.assertTrue(app.runs_view()["stale"])
+
+    def test_the_fingerprint_follows_the_code(self):
+        import shutil
+        copy = Path(self.data.name) / "pkg"
+        shutil.copytree(self.server.PACKAGE, copy, ignore=shutil.ignore_patterns("__pycache__", "web"))
+        with mock.patch.object(self.server, "PACKAGE", copy):
+            same = self.server.code_fingerprint()
+            self.assertEqual(same, self.server.CODE)
+            (copy / "web").mkdir()
+            (copy / "web" / "app.js").write_text("// pages are read on every request")
+            self.assertEqual(self.server.code_fingerprint(), same)
+            with open(copy / "catalog.json", "a") as f:
+                f.write("\n")
+            self.assertNotEqual(self.server.code_fingerprint(), same)
+
     def test_a_server_error_is_logged_with_its_traceback(self):
         self.serve()
 
@@ -146,10 +185,26 @@ class ServerApi(unittest.TestCase):
         opened = cls.post_static(cls.base + "/api/projects", {"path": str(V7)})
         cls.pid = opened["id"]
         cls.api = f"/api/p/{cls.pid}"
+        if not SLOW:
+            cls.drop_panel(cls.api)
+
+    @classmethod
+    def drop_panel(cls, api):
+        # Opening queues every plate's current settings, the panel's too: two slices of
+        # 1-1.5 min that every trial here would wait behind on a cold cache. Removed as the
+        # page's Remove does; the worker skips removed runs.
+        with urllib.request.urlopen(cls.base + f"{api}/runs", timeout=30) as r:
+            runs = json.loads(r.read())["runs"]
+        for run in runs:
+            if run["plate"] == 3:
+                req = urllib.request.Request(cls.base + f"{api}/runs/{run['id']}", method="DELETE")
+                urllib.request.urlopen(req, timeout=10).read()
 
     @classmethod
     def tearDownClass(cls):
+        cls.hub.stopping = True
         cls.httpd.shutdown()
+        bambu.stop_all()  # a slice still running would outlive the tests
         cls.data.cleanup()
 
     @staticmethod
@@ -170,7 +225,7 @@ class ServerApi(unittest.TestCase):
         with urllib.request.urlopen(req, timeout=30) as r:
             return json.loads(r.read())
 
-    def wait_done(self, run_id, timeout=300):
+    def wait_done(self, run_id, timeout=900 if SLOW else 300):
         t0 = time.time()
         while time.time() - t0 < timeout:
             run = self.get(f"{self.api}/runs/{run_id}")
@@ -179,7 +234,6 @@ class ServerApi(unittest.TestCase):
             time.sleep(0.5)
         self.fail(f"run {run_id} not done after {timeout} s")
 
-    @unittest.skipUnless(measured_with_this_bambu(), f"times measured with Bambu Studio {MEASURED_WITH}")
     def test_project_and_baseline_lid(self):
         info = self.get(f"{self.api}/project")
         self.assertEqual([p["index"] for p in info["plates"]], [1, 2, 3])
@@ -189,21 +243,26 @@ class ServerApi(unittest.TestCase):
         lid = next(r for r in runs if r["plate"] == 1 and r["kind"] == "baseline")
         lid = self.wait_done(lid["id"])
         self.assertEqual(lid["status"], "done")
-        self.assertAlmostEqual(lid["metrics"]["total_s"], 8670.84, delta=1)
+        self.assertEqual(lid["bambu_studio"], paths.studio_version())
+        # the same numbers as a slice of the same bytes outside the app (a cache hit)
+        self.assertEqual(lid["metrics"]["total_s"], bambu.slice_file(V7, 1).total_s)
+        check_time_model(self, lid["folder"], 1)
         self.assertEqual(lid["metrics"]["noise_s"], 0)
         analysis = self.get(f"{self.api}/runs/{lid['id']}/analysis")
-        self.assertAlmostEqual(analysis["total_s"], lid["metrics"]["total_s"], delta=1)
+        self.assertAlmostEqual(analysis["bambu_total_s"], lid["metrics"]["total_s"], delta=0.00005 * lid["metrics"]["total_s"])
         blob = self.get(f"{self.api}/runs/{lid['id']}/layer/7")
         n_ext, n_tr = struct.unpack("<II", blob[:8])
         self.assertEqual(len(blob), 8 + 4 * (10 * n_ext + 5 * n_tr))
         self.assertEqual(n_ext, analysis["layers"][7]["ext_count"])
 
-    @unittest.skipUnless(measured_with_this_bambu(), f"times measured with Bambu Studio {MEASURED_WITH}")
     def test_trial_through_the_api(self):
         run = self.post(f"{self.api}/runs", {"plate": 1, "scope": "plate",
                                       "changes": [{"key": "bridge_speed", "value": "100", "object_id": None}]})
         run = self.wait_done(run["id"])
-        self.assertAlmostEqual(run["metrics"]["total_s"], 8670.84 - 1130.0, delta=5)  # −18m50s, measured in P1
+        base = self.wait_done(next(r for r in self.get(f"{self.api}/runs")["runs"] if r["plate"] == 1 and r["kind"] == "baseline")["id"])
+        self.assertEqual(run["bambu_studio"], base["bambu_studio"])
+        # −18m50s, measured in P1 with 02.08.04.57 (8670.84 → 7540.84 s) and again with 02.08.02.61 (8663.40 → 7533.37 s)
+        self.assertAlmostEqual(run["metrics"]["total_s"] - base["metrics"]["total_s"], -1130.0, delta=5)
         again = self.post(f"{self.api}/runs", {"plate": 1, "scope": "plate",
                                         "changes": [{"key": "bridge_speed", "value": "100", "object_id": None}]})
         self.assertEqual(again["id"], run["id"])  # the same change is one run
@@ -298,6 +357,8 @@ class ServerApi(unittest.TestCase):
         # the copy is the same bytes, so its baselines come straight from the slice cache
         runs = self.get(f"/api/p/{res['id']}/runs")["runs"]
         self.assertEqual(sorted(r["plate"] for r in runs), [1, 2, 3])
+        if not SLOW:
+            self.drop_panel(f"/api/p/{res['id']}")
 
 
 if __name__ == "__main__":

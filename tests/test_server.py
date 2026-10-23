@@ -1,5 +1,9 @@
-"""The local app's API against the real v7 project (slices come from the cache)."""
+"""The local app: its HTTP layer, and its API against the real v7 project (slices come from the cache)."""
 
+import contextlib
+import http.client
+import importlib
+import io
 import json
 import os
 import struct
@@ -14,6 +18,116 @@ from slicer_optimizer import bambu
 from . import MEASURED_WITH, measured_with_this_bambu
 
 V7 = Path(os.environ.get("SLICER_OPT_V7", "/nonexistent/gaveta_painel_v7.3mf"))
+
+
+class Http(unittest.TestCase):
+    """Connections, request checks and errors. No slicing and no project needed."""
+
+    def setUp(self):
+        self.data = tempfile.TemporaryDirectory()
+        self.old = os.environ.get("SLICER_OPT_DATA")
+        os.environ["SLICER_OPT_DATA"] = self.data.name
+        from slicer_optimizer import server
+        self.server = importlib.reload(server)
+        self.httpd, self.hub = self.server.make_server(port=0, start_worker=False)
+        self.port = self.httpd.server_address[1]
+        self.serving = False
+
+    def tearDown(self):
+        if self.serving:
+            self.httpd.shutdown()
+        self.httpd.server_close()
+        if self.old is None:
+            os.environ.pop("SLICER_OPT_DATA", None)
+        else:
+            os.environ["SLICER_OPT_DATA"] = self.old
+        importlib.reload(self.server)
+        self.data.cleanup()
+
+    def serve(self):
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        self.serving = True
+
+    def request(self, method, path, body=None, headers=None):
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        try:
+            c.request(method, path, body=body, headers=headers or {})
+            r = c.getresponse()
+            data = r.read()
+        finally:
+            c.close()
+        return r.status, json.loads(data) if data and "json" in r.headers.get("Content-Type", "") else data
+
+    def test_a_burst_of_connections_is_answered(self):
+        # The project page asks for 13 module files at once, one connection each (HTTP/1.0).
+        # Connections not accepted yet wait in the listen backlog; with the default 5 the
+        # kernel reset the rest, and the page lost tabs or never started.
+        conns = [http.client.HTTPConnection("127.0.0.1", self.port, timeout=3) for _ in range(20)]
+        refused = []
+        for c in conns:
+            try:
+                c.connect()  # every one waiting before the server accepts any
+            except OSError as e:
+                refused.append(type(e).__name__)
+        self.serve()
+        codes = []
+        for c in conns:
+            try:
+                if c.sock is not None:
+                    c.request("GET", "/web/app.js")
+                    codes.append(c.getresponse().status)
+            except OSError as e:
+                codes.append(type(e).__name__)
+            finally:
+                c.close()
+        self.assertEqual((refused, codes), ([], [200] * 20))
+
+    def test_other_hosts_are_refused(self):
+        # A site whose name points at 127.0.0.1 (DNS rebinding) could read every answer
+        self.serve()
+        status, body = self.request("GET", "/api/projects", headers={"Host": f"rebind.example:{self.port}"})
+        self.assertEqual(status, 403)
+        self.assertNotIn("home", body)
+        self.assertEqual(self.request("GET", "/", headers={"Host": f"rebind.example:{self.port}"})[0], 403)
+        self.assertEqual(self.request("GET", "/api/health", headers={"Host": f"localhost:{self.port}"})[0], 200)
+        self.assertEqual(self.request("GET", "/api/health")[0], 200)
+
+    def test_other_sites_cant_post(self):
+        # A page elsewhere can send a "simple" POST (text/plain, no preflight) without reading the answer
+        self.serve()
+        evil = {"Origin": "https://evil.example", "Content-Type": "text/plain"}
+        self.assertEqual(self.request("POST", "/api/quit", headers=evil)[0], 403)
+        self.assertFalse(self.hub.stopping)
+        self.assertEqual(self.request("GET", "/api/health")[0], 200)  # still running
+        body = json.dumps({"path": "~/Downloads/x.3mf"})
+        self.assertEqual(self.request("POST", "/api/projects", body, evil)[0], 403)
+        other_port = {"Origin": "http://127.0.0.1:1", "Content-Type": "application/json"}
+        self.assertEqual(self.request("POST", "/api/projects", body, other_port)[0], 403)
+        # Without a preflight-free way in, a body has to be JSON
+        status, res = self.request("POST", "/api/projects", body, {"Content-Type": "text/plain"})
+        self.assertEqual((status, res["error"]), (415, "send the request body as application/json"))
+        # The app's own page, and tools that send no Origin
+        own = {"Origin": f"http://127.0.0.1:{self.port}", "Content-Type": "application/json"}
+        status, res = self.request("POST", "/api/projects", body, own)
+        self.assertEqual(status, 400)
+        self.assertIn("no file at", res["error"])
+        status, res = self.request("POST", "/api/projects")  # no body, no Content-Type (Stop, Continue, Quit)
+        self.assertEqual(status, 400)
+        self.assertIn("pick a .3mf file", res["error"])
+
+    def test_a_server_error_is_logged_with_its_traceback(self):
+        self.serve()
+
+        def broken():
+            raise RuntimeError("boom")
+
+        self.hub.recent = broken
+        log = io.StringIO()
+        with contextlib.redirect_stderr(log):  # under `slicer-opt open`, stderr is the app's log file
+            status, res = self.request("GET", "/api/projects")
+        self.assertEqual((status, res["error"]), (500, "RuntimeError: boom"))
+        self.assertIn("GET /api/projects failed:\nTraceback", log.getvalue())
+        self.assertIn('raise RuntimeError("boom")', log.getvalue())
 
 
 @unittest.skipUnless(bambu.cli_path().exists() and V7.exists(), "needs Bambu Studio and the v7 project")

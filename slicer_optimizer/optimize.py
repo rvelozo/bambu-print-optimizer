@@ -284,20 +284,35 @@ def limits_for(raw: dict, base: dict) -> dict[str, tuple[str, float]]:
 
 
 def recommend(points: list[dict], weights: dict, limits: dict) -> dict:
-    """The pick for these priorities and the best feasible point for each goal alone.
+    """The pick for these priorities and the best feasible point for each goal.
 
-    `points` are dicts of goals plus "run_id". Returns run ids.
+    Each goal's best comes from the Pareto front over all the chosen goals, so it
+    is never a point another one beats (the lightest at 6209 s when 5077 s gives
+    the same grams and stiffness). `points` are dicts of goals plus "run_id".
+    Returns run ids.
     """
     goals = [g for g, w in weights.items() if w > 0]
     i = search.pick(points, weights, limits)
     out = {"pick": points[i]["run_id"] if i is not None else None, "best_for": {}}
-    for g in goals:
-        j = search.pick(points, {g: 1.0}, limits)
-        if j is not None:
-            out["best_for"][g] = points[j]["run_id"]
     ok = [p for p in points if search.feasible(p, limits) and all(p.get(g) is not None for g in goals)]
-    out["front"] = [ok[x]["run_id"] for x in search.pareto(ok, goals)] if goals else []
+    front = [ok[x] for x in search.pareto(ok, goals)] if goals else []
+    for g in goals:
+        j = search.best_for(front, g, weights)
+        if j is not None:
+            out["best_for"][g] = front[j]["run_id"]
+    out["front"] = [p["run_id"] for p in front]
     return out
+
+
+def measurable(weights: dict, base_goals: dict) -> dict:
+    """The weights of the goals the plate's current settings could be measured on.
+
+    A goal no slice can measure (the stiffness proxy on walls printed as arcs)
+    would leave no point with every chosen goal, and no pick at all.
+    """
+    if not base_goals:
+        return weights
+    return {g: w for g, w in weights.items() if base_goals.get(g) is not None}
 
 
 # ---- the store ---------------------------------------------------------------------------
@@ -529,7 +544,8 @@ class Optimizations:
         data = self._data(item)
         base_goals = data["base_goals"]
         limits = limits_for(item.get("limits", {}), base_goals)
-        rec = recommend(data["points"], item["weights"], limits) if data["points"] else {"pick": None, "best_for": {}, "front": []}
+        rec = (recommend(data["points"], measurable(item["weights"], base_goals), limits) if data["points"]
+               else {"pick": None, "best_for": {}, "front": []})
         catalog = {k["key"]: k for k in search.catalog_for(self.app.project, item["plate"])}
         solo = {(e["key"], r["value"]): r for e in data["effects"] for r in e["values"] if r.get("measured")}
 

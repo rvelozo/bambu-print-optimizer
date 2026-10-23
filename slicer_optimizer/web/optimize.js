@@ -464,8 +464,17 @@ function qualityTable(q) {
 }
 
 function alternatives(o, chosen) {
-  const entries = chosen.map((g) => [g, o.best_for[g]]).filter(([, b]) => b);
-  if (!o.pick || !entries.length) return "";
+  // One chip per point: goals whose best is the same point share a chip, and the pick's own join Recommended.
+  const chips = new Map();  // run id -> {b, labels}
+  for (const g of chosen) {
+    const b = o.best_for[g];
+    if (!b) continue;
+    if (!chips.has(b.run_id)) chips.set(b.run_id, { b, labels: [] });
+    chips.get(b.run_id).labels.push(BEST[g]);
+  }
+  const pickLabels = o.pick ? chips.get(o.pick.run_id)?.labels || [] : [];
+  if (o.pick) chips.delete(o.pick.run_id);
+  if (!o.pick || !chips.size) return "";
   const shown = [...new Set(["time_s", "grams", ...chosen])];  // your goals, plus time and weight
   const chip = (label, b, id) => {
     const on = ui.altPick === id;
@@ -473,8 +482,8 @@ function alternatives(o, chosen) {
     return `<button type="button" class="opt-alt ${on ? "on" : ""}" data-alt="${id}"><strong>${label}</strong><span class="small">${stats}</span></button>`;
   };
   return `<div class="opt-alts"><span class="muted small">Other good points</span>` +
-    `<button type="button" class="opt-alt ${!ui.altPick ? "on" : ""}" data-alt=""><strong>Recommended</strong><span class="small">${shown.filter((g) => o.pick.goals[g] != null).map((g) => value(g, o.pick.goals[g])).join(", ")}</span></button>` +
-    entries.map(([g, b]) => chip(BEST[g], b, b.run_id)).join("") + `</div>`;
+    `<button type="button" class="opt-alt ${!ui.altPick ? "on" : ""}" data-alt=""><strong>${["Recommended", ...pickLabels].join(" · ")}</strong><span class="small">${shown.filter((g) => o.pick.goals[g] != null).map((g) => value(g, o.pick.goals[g])).join(", ")}</span></button>` +
+    [...chips.values()].map(({ b, labels }) => chip(labels.join(" · "), b, b.run_id)).join("") + `</div>`;
 }
 
 function effectsTable(o, chosen) {

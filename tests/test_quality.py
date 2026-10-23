@@ -28,7 +28,7 @@ def fake(layer_segments, heights=None):
         for feature, x0, y0, x1, y1, w, v in segs:
             length = math.hypot(x1 - x0, y1 - y0)
             a.x0.append(x0); a.y0.append(y0); a.x1.append(x1); a.y1.append(y1)
-            a.width.append(w); a.height.append(0.4 if feature == "Bridge" else h)
+            a.width.append(w); a.height.append({"Bridge": 0.4, "Ironing": 0.0075}.get(feature, h))  # Bambu's tags
             a.speed.append(v); a.flow.append(0.0); a.volume.append(0.0); a.time.append(length / v)
             a.feat.append(a._id(a.features, feature)); a.layer.append(k)
     return a
@@ -93,6 +93,13 @@ class Measure(unittest.TestCase):
     def test_layer_heights_leave_out_the_thick_bridge_tag(self):
         a = fake([walled(5)] * 3 + [walled(5) + [("Bridge", -4, 0, 4, 0, 0.4, 50.0)] * 5])
         a.layers[-1]["h"] = 0.4  # the tag a layer ends on can be the bridge's
+        self.assertEqual(a.layer_heights()[1:], [H] * 4)
+
+    def test_layer_heights_leave_out_the_ironing_tag(self):
+        # Ironing passes cover the whole top (here 180 mm of lines against 76 mm of walls)
+        ironing = [("Ironing", -4.5, y / 2, 4.5, y / 2, 0.4, 50.0) for y in range(-9, 11)]
+        a = fake([walled(5)] * 3 + [walled(5) + ironing])
+        a.layers[-1]["h"] = 0.0075
         self.assertEqual(a.layer_heights()[1:], [H] * 4)
 
 

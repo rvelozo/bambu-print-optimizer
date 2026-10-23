@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import itertools
 import json
-import math
 from pathlib import Path
 
 from .project3mf import Project, ProjectError
@@ -147,7 +146,10 @@ def pick(points: list[dict], weights: dict[str, float], limits: dict[str, tuple[
 
     Objectives are normalized to [0, 1] over the feasible points (0 = best seen).
     A plain weighted sum can never pick a point in a concave part of the front;
-    the Chebyshev distance can. A 1% sum term breaks ties.
+    the Chebyshev distance can. A 1% sum term breaks ties. Points that still tie
+    (the same values on every chosen goal: a speed change leaves grams and
+    stiffness as they were) go by the goals not chosen, in GOALS order, so the
+    pick is never a slower copy of another point.
     """
     goals = [g for g, w in weights.items() if w > 0]
     if not goals:
@@ -158,7 +160,8 @@ def pick(points: list[dict], weights: dict[str, float], limits: dict[str, tuple[
     front = [ok[i] for i in pareto([points[i] for i in ok], goals)]
     lo = {g: min(points[i][g] for i in ok) for g in goals}
     hi = {g: max(points[i][g] for i in ok) for g in goals}
-    best, best_score = None, math.inf
+    others = [g for g in GOALS if g not in goals]
+    best, best_key = None, None
     for i in front:
         terms = []
         for g in goals:
@@ -166,7 +169,28 @@ def pick(points: list[dict], weights: dict[str, float], limits: dict[str, tuple[
             v = points[i][g]
             norm = 0.0 if span == 0 else ((v - lo[g]) / span if _better(g) == "lower" else (hi[g] - v) / span)
             terms.append(weights[g] * norm)
-        score = max(terms) + 0.01 * sum(terms)
-        if score < best_score:
-            best, best_score = i, score
+        key = (max(terms) + 0.01 * sum(terms), _rank(points[i], others))
+        if best_key is None or key < best_key:
+            best, best_key = i, key
     return best
+
+
+def best_for(points: list[dict], goal: str, weights: dict[str, float]) -> int | None:
+    """Index of the best point on one goal; among points tied on it, the one these weights pick.
+
+    Give it the Pareto front over every chosen goal: a point that ties on `goal` but
+    is worse on another goal (the same grams in 20 minutes more) is then never offered.
+    """
+    have = [i for i, p in enumerate(points) if p.get(goal) is not None]
+    if not have:
+        return None
+    sign = 1 if _better(goal) == "lower" else -1
+    top = min(sign * points[i][goal] for i in have)
+    tied = [i for i in have if sign * points[i][goal] == top]
+    j = pick([points[i] for i in tied], weights) if len(tied) > 1 else 0
+    return tied[j if j is not None else 0]
+
+
+def _rank(p: dict, goals: list[str]) -> tuple:
+    """Sort key: better first on each goal in turn, a missing value last."""
+    return tuple((p.get(g) is None, 0 if p.get(g) is None else p[g] if _better(g) == "lower" else -p[g]) for g in goals)

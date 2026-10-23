@@ -1,6 +1,7 @@
 """Opening projects in the app: paths, uploads, the recent list, and files that change on disk.
 
-No slicing here: the hub runs without its worker, so runs stay queued.
+No slicing here: the hub runs without its worker, so runs stay queued, or the
+slicer is replaced by a stub.
 """
 
 import importlib
@@ -8,10 +9,12 @@ import io
 import json
 import os
 import tempfile
+import threading
 import time
 import unittest
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
 
 from slicer_optimizer.project3mf import ProjectError
 
@@ -77,6 +80,67 @@ class HubTest(unittest.TestCase):
         finally:
             self.server.App.process = original
         self.assertEqual(sorted(done), sorted(r["id"] for r in app.runs.current()))
+
+    def test_removing_a_run_while_it_slices_keeps_the_worker(self):
+        # The run list offers Remove on a trial while it slices. The worker's bookkeeping for the
+        # removed run raised KeyError twice and ended the one thread that slices for every project.
+        slicing, release = threading.Event(), threading.Event()
+        res = SimpleNamespace(folder=Path(self.tmp.name), sha256="0" * 64, total_s=100.0, model_s=90.0, grams=10.0,
+                              support_s=0.0, noise_s=0.0, samples=1, tolerance_s=0.5, wall_s=1.0, feature_s={})
+        analysis = {"flow": {"cap": None, "near_cap_s": 0.0}, "filament": {}, "quality": None, "layers": []}
+
+        def slice_bytes(data, plate, repeats=1):
+            slicing.set()
+            release.wait(5)
+            return res
+
+        originals = (self.server.bambu.slice_bytes, self.server.layers.load_or_build)
+        self.server.bambu.slice_bytes = slice_bytes
+        self.server.layers.load_or_build = lambda folder, plate: analysis
+        try:
+            hub = self.server.Hub(start_worker=False)
+            app = hub.open(self.file)
+            for r in app.runs.current():  # the baselines: not what this is about
+                app.runs.update(r["id"], status="done")
+            hub.worker.start()
+            first = app.runs.add(1, [{"key": "bridge_speed", "value": "80", "object_id": None}], None, "trial")
+            app.enqueue(first["id"])
+            self.assertTrue(slicing.wait(5))
+            self.assertEqual(app.runs.runs[first["id"]]["status"], "slicing")
+            with app.runs.lock:  # what DELETE /runs/<id> does
+                app.runs.runs.pop(first["id"])
+                app.runs.save()
+            release.set()
+            second = app.runs.add(1, [{"key": "bridge_speed", "value": "90", "object_id": None}], None, "trial")
+            app.enqueue(second["id"])
+            t0 = time.time()
+            while app.runs.runs[second["id"]]["status"] != "done" and time.time() - t0 < 5:
+                time.sleep(0.02)
+        finally:
+            self.server.bambu.slice_bytes, self.server.layers.load_or_build = originals
+        self.assertTrue(hub.worker.is_alive())
+        self.assertEqual(app.runs.runs[second["id"]]["status"], "done")
+        self.assertNotIn(first["id"], app.runs.runs)  # stays removed
+
+    def test_a_saved_variant_stays_listed_for_the_print_log(self):
+        # Prints offers search runs (every Optimize and Designer candidate) only when pinned
+        app = self.hub.open(self.file)
+        run = app.runs.add(1, [{"key": "bridge_speed", "value": "80", "object_id": None}], None, "search")
+        sliced = SimpleNamespace(sha256="0" * 64, total_s=100.0, grams=10.0)
+        original = self.server.bambu.slice_bytes
+        self.server.bambu.slice_bytes = lambda data, plate, **kw: sliced
+        try:
+            out = Path(self.tmp.name) / "out"
+            out.mkdir()
+            first = app.save_run(run, str(out / "variant"), overwrite=False)
+            app.save_run(run, str(out / "variant"), overwrite=True)  # saved again: listed once
+            second = app.save_run(run, str(out / "other.3mf"), overwrite=False)
+        finally:
+            self.server.bambu.slice_bytes = original
+        saved = app.runs.runs[run["id"]]
+        self.assertTrue(saved["pinned"])
+        self.assertEqual(saved["saved_as"], [first["saved"], second["saved"]])
+        self.assertEqual(first["saved"], str(out / "variant.3mf"))
 
     def test_pasted_paths(self):
         quoted = f"'{self.file}'"

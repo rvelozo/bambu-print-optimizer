@@ -70,6 +70,20 @@ include the panel plates (~1.5 min each).
   worker looks runs up through the hub (a test covers this race).
 - `DATA/server.lock` (flock) keeps one server per data folder; it holds
   `{"pid", "port"}` for `slicer-opt open`.
+- The listen backlog is 128 (`_Server`). Responses are HTTP/1.0, one
+  connection each, and the project page asks for 13 files at once: with the
+  stdlib's backlog of 5 the kernel reset 191 of 390 requests in 30 such
+  bursts, and a page that loses a module loses a tab or never starts.
+- Every request needs Host 127.0.0.1/localhost/[::1] with the app's port, and a
+  non-GET with an Origin header needs the app's own origin (403 otherwise). A
+  request body must be `application/json` (415): a text/plain one is a "simple"
+  request another site can send without a preflight. `slicer-opt open` sends
+  no Origin; bodyless POSTs (Stop, Continue, Quit) need no Content-Type.
+- A 500 logs its traceback to stderr, which `slicer-opt open` points at
+  `paths.log_file()`. A run removed while it slices stays removed
+  (`Runs.update` ignores unknown ids); the worker can't die on its bookkeeping.
+- Saving a run as a .3mf pins it and records `saved_as`: Prints lists search
+  runs only when pinned or saved.
 - Native dialogs run `osascript` from the server. The dialog window opens at
   window layer 8, above app windows (measured with CGWindowList), but focus
   stays in the browser until it's clicked. Quitting stops a running slice
@@ -189,7 +203,34 @@ an override written there slices the same as the print-wide value.
   layer), and a layer's last LAYER_HEIGHT tag can be that one.
   `Analysis.layer_heights()` leaves bridge lines out; `layers.build` uses it
   for each layer's `h` (the stiffness proxy read 86.1 % instead of 83.8 % on
-  the v7 lid with 2 top shells before this).
+  the v7 lid with 2 top shells before this). Ironing is tagged
+  `; LAYER_HEIGHT: 0.0075` and covers the whole top, so it's left out too
+  (with ironing_type=top the lid's top layer read 0.0075 mm and its stiffness
+  73.3 % instead of 94.6 %).
+
+## Stiffness proxy notes (verified 2026-10-23, 02.08.02.61)
+
+- `metrics.stiffness_proxy`: each slab layer's material fraction is its
+  extruded volume over `outline_mm2` x h, capped at 1. `layers.outline_areas`
+  takes the outer wall loops (Outer wall plus Overhang wall stretches that
+  chain on), holes by even-odd nesting, plus half the line width along each
+  loop (the walls are centre lines). Solid layers read 1.011 (lid), 1.00-1.02
+  (rails), 0.95-1.00 (panel); a thick bridge layer reads 1.4.
+- The earlier reference (median of the densest half of the slab's layers)
+  was a sparse layer itself wherever most layers have sparse infill: the
+  rails (72 of 80 layers) read 88.2 / 82.2 / 79.0 % at 5 / 15 / 25 % infill,
+  and the optimizer called 5 % infill stronger. Now 48.9 / 55.1 / 59.2 %. Lid:
+  94.75 / 95.21 / 96.04 (was 94.16 / 94.60 / 95.40). Counting layers with any
+  sparse infill doesn't tell a plate from a block: 8 of the lid's 11 slab
+  layers have some (its front bar).
+- G2/G3 arcs aren't toolpath segments (gcode.py times them as one block but
+  records no segment), so with arc fitting on (Bambu's default; the v7 file
+  turns it off) outer loops have gaps: the outline is None and so is the
+  proxy ("can't be measured"). `optimize.measurable` drops a goal the
+  baseline can't measure from the weights, or nothing would be picked.
+- The panel's grid: the coarse layers' 1938 openings are holes in the outline
+  (layers 1-4 read 0.94-0.98). The fine bars over them are Outer wall and
+  Overhang wall lines over air and read 1.39-1.41, like a thick bridge layer.
 
 ## Per-variant values
 

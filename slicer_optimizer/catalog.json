@@ -26,7 +26,7 @@
    "unit": "%",
    "better": "higher",
    "source": "proxy",
-   "explain": "Bending stiffness of the printed material per layer, relative to a solid part of the same height. Beam theory with perfect layer bonding: compare variants of one flat part, not different parts.",
+   "explain": "Bending stiffness of the printed material per layer, relative to a solid part of the same height. Beam theory with perfect layer bonding: compare variants of one flat part, not different parts. It sees how much plastic each layer holds, not the infill's shape. Not measured when walls print as arcs (Arc fitting on).",
    "want": "Stronger"
   },
   "quality": {
@@ -162,8 +162,7 @@
     "cubic"
    ],
    "goals": [
-    "time_s",
-    "stiffness"
+    "time_s"
    ],
    "explain": "Shape of the inside fill. Gyroid has no crossings on one layer; grid crosses itself.",
    "needs": "Sparse infill"

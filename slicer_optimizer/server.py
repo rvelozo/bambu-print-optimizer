@@ -26,6 +26,7 @@ import os
 import queue
 import re
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -41,7 +42,7 @@ from .prints import ISSUES, OUTCOMES, PrintLog
 from .project3mf import Change, Project, ProjectError
 from .trial import PlannedChange, Trial, save_variant
 
-METRICS_VERSION = 10  # bump to recompute stored run metrics (from the cache) on startup
+METRICS_VERSION = 11  # bump to recompute stored run metrics (from the cache) on startup
 DATA = paths.data_dir()
 WEB = Path(__file__).parent / "web"
 MAX_UPLOAD = 1 << 30
@@ -49,6 +50,10 @@ PENDING = ("queued", "slicing", "analysing")
 
 
 class NotFound(ProjectError):
+    pass
+
+
+class WrongMediaType(ProjectError):
     pass
 
 
@@ -120,7 +125,10 @@ class Runs:
 
     def update(self, run_id: str, **fields) -> None:
         with self.lock:
-            self.runs[run_id].update(fields)
+            run = self.runs.get(run_id)
+            if run is None:
+                return  # removed while it was being sliced: it stays removed
+            run.update(fields)
             self.save()
 
 
@@ -164,8 +172,11 @@ class Worker(threading.Thread):
             except Exception as e:  # keep the worker alive; report on the run
                 if self.hub.stopping:
                     return  # quitting stopped this slice; it stays pending and runs next time
-                app.runs.update(run_id, status="error", error=f"{type(e).__name__}: {e}",
-                                trace=traceback.format_exc()[-2000:])
+                try:
+                    app.runs.update(run_id, status="error", error=f"{type(e).__name__}: {e}",
+                                    trace=traceback.format_exc()[-2000:])
+                except Exception:  # the report itself failed: log it, the worker slices for every project
+                    traceback.print_exc()
             finally:
                 self.current = None
 
@@ -255,13 +266,17 @@ class App:
     def process(self, run_id: str) -> None:
         with self.lock:
             project, sha = self.project, self.runs.source_sha
-        run = self.runs.runs[run_id]
+        run = self.runs.runs.get(run_id)
+        if run is None:
+            return  # removed after the worker picked it up
         if run["source_sha"] != sha:
             self.runs.update(run_id, status="cancelled", error="the file changed before this was sliced")
             return
         data = project.build(self.changes_of(run)) if run["changes"] else project.source_bytes()
         self.runs.update(run_id, status="slicing", started=time.time(), error=None, trace=None)
         res = bambu.slice_bytes(data, run["plate"], repeats=2 if run["kind"] == "baseline" else 1)
+        if run_id not in self.runs.runs:
+            return  # removed while slicing: the slice stays in the cache, nothing to analyse
         self.runs.update(run_id, status="analysing")
         t0 = time.monotonic()
         analysis = layers.load_or_build(res.folder, run["plate"])
@@ -377,6 +392,9 @@ class App:
                    for c in self.changes_of(run)]
         trial = Trial(run["plate"], planned, base_res, res, data)
         path, prov = save_variant(project, trial, dest_path, overwrite=overwrite)
+        # A saved variant is one you may print: keep it listed (Prints offers pinned and saved runs)
+        saved_as = [p for p in run.get("saved_as") or [] if p != str(path)] + [str(path)]
+        self.runs.update(run["id"], pinned=True, saved_as=saved_as)
         return {"saved": str(path), "provenance": str(prov), "baseline_run": base["id"] if base else None}
 
     def baseline(self, plate: int) -> dict | None:
@@ -713,18 +731,44 @@ class Handler(BaseHTTPRequestHandler):
 
     def _body(self) -> dict:
         n = int(self.headers.get("Content-Length") or 0)
+        if n and (self.headers.get("Content-Type") or "").split(";")[0].strip().lower() != "application/json":
+            # a text/plain body needs no CORS preflight, so another site's page could send one
+            raise WrongMediaType("send the request body as application/json")
         return json.loads(self.rfile.read(n) or b"{}")
+
+    def _foreign(self, method: str) -> str | None:
+        """Why a request can't be from this app's own pages or tools, if it can't.
+
+        The Host check stops DNS rebinding (another site's name pointed at 127.0.0.1);
+        the Origin check stops another site's page posting here. Tools such as
+        `slicer-opt open` send no Origin.
+        """
+        port = self.server.server_address[1]
+        ours = {f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"}
+        if (self.headers.get("Host") or "").lower() not in ours:
+            return "this app only answers at 127.0.0.1 or localhost"
+        origin = self.headers.get("Origin")
+        if method != "GET" and origin is not None and origin.lower() not in {f"http://{h}" for h in ours}:
+            return "requests from other sites are refused"
+        return None
 
     def _handle(self, method: str) -> None:
         try:
+            why = self._foreign(method)
+            if why:
+                return self._error(403, why)
             self._route(method)
         except (BrokenPipeError, ConnectionResetError):
             self.close_connection = True  # the client hung up (closed tab, timed-out check): nothing to answer
         except NotFound as e:
             self._error(404, str(e))
+        except WrongMediaType as e:
+            self._error(415, str(e))
         except (ProjectError, ValueError, KeyError, FileNotFoundError, bambu.SliceError) as e:
             self._error(400, str(e))
         except Exception as e:
+            print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {method} {self.path} failed:\n{traceback.format_exc()}",
+                  file=sys.stderr, flush=True)  # the app log under `slicer-opt open`
             self._error(500, f"{type(e).__name__}: {e}")
 
     def do_GET(self):
@@ -925,6 +969,13 @@ class Handler(BaseHTTPRequestHandler):
         self._send(200, path.read_bytes(), ctype)
 
 
+class _Server(ThreadingHTTPServer):
+    # Listen backlog. The default 5 makes the kernel reset connections when the project page
+    # asks for its 13 module files at once (HTTP/1.0: one connection each), and a page that
+    # loses a module loses a tab or never starts. macOS caps it at kern.ipc.somaxconn, 128.
+    request_queue_size = 128
+
+
 def make_server(port: int = 8765, host: str = "127.0.0.1", start_worker: bool = True) -> tuple[ThreadingHTTPServer, Hub]:
     hub = Hub(start_worker=start_worker)
 
@@ -932,8 +983,8 @@ def make_server(port: int = 8765, host: str = "127.0.0.1", start_worker: bool = 
         pass
 
     BoundHandler.hub = hub
-    httpd = ThreadingHTTPServer((host, port), BoundHandler)
-    httpd.daemon_threads = True
+    httpd = _Server((host, port), BoundHandler)
+
     def quit():
         hub.stopping = True
         httpd.shutdown()

@@ -153,15 +153,16 @@ class Analysis:
     def layer_heights(self) -> list[float]:
         """Each layer's thickness: the LAYER_HEIGHT its toolpaths carry, most of them by length.
 
-        Bridge lines are left out: Bambu tags a thick bridge with its line's height
-        (0.4 mm in a 0.2 mm layer). The tag a layer ends on can be that one, so
-        layers[i]["h"] is not always the layer's thickness. A layer with nothing
-        else printed gets its Z step.
+        Bridge and ironing lines are left out: Bambu tags a thick bridge with its
+        line's height (0.4 mm in a 0.2 mm layer) and ironing with its own thin one
+        (0.0075 mm), which covers the whole top surface and would win the vote.
+        The tag a layer ends on can be either, so layers[i]["h"] is not always the
+        layer's thickness. A layer with nothing else printed gets its Z step.
         """
-        bridge = {i for i, name in enumerate(self.features) if name == "Bridge"}
+        skip = {i for i, name in enumerate(self.features) if name in ("Bridge", "Ironing", "Support ironing")}
         votes: list[dict[float, float]] = [{} for _ in self.layers]
         for i, layer in enumerate(self.layer):
-            if self.feat[i] in bridge:
+            if self.feat[i] in skip:
                 continue
             h = round(self.height[i], 4)
             v = votes[layer]

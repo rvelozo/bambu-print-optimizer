@@ -161,6 +161,33 @@ class Recommend(unittest.TestCase):
         self.assertEqual(optimize.recommend(points, {"time_s": 1}, limits)["pick"], "noise")
         self.assertEqual(optimize.recommend(points, {"time_s": 1}, optimize.limits_for({"quality_pct": 90}, {}))["pick"], "trade")
 
+    # The v7 lid, Oct 2026: two bridge speeds give the same grams and stiffness, 19 min apart.
+    TIED = [
+        {"run_id": "base", "time_s": 8670, "grams": 130.71, "stiffness": 94.6},
+        {"run_id": "slow", "time_s": 6209, "grams": 77.82, "stiffness": 85.34},   # bridge 50
+        {"run_id": "fast", "time_s": 5077, "grams": 77.82, "stiffness": 85.34},   # bridge 100: beats "slow"
+        {"run_id": "stiff", "time_s": 8014, "grams": 120.0, "stiffness": 96.0},
+    ]
+
+    def test_best_for_a_goal_is_never_beaten_on_the_others(self):
+        r = optimize.recommend(self.TIED, {"time_s": 3, "grams": 3, "stiffness": 3}, {})
+        self.assertEqual(r["best_for"]["grams"], "fast")
+        self.assertNotIn("slow", r["front"])
+
+    def test_ties_on_the_chosen_goals_go_to_the_faster_point(self):
+        # time not chosen: "slow" and "fast" tie on every chosen goal
+        r = optimize.recommend(self.TIED, {"grams": 3, "stiffness": 3}, {})
+        self.assertEqual(r["best_for"]["grams"], "fast")
+        self.assertEqual(r["best_for"]["stiffness"], "stiff")
+        self.assertEqual(optimize.recommend(self.TIED, {"grams": 1}, {})["pick"], "fast")
+
+    def test_a_goal_that_cant_be_measured_is_left_out(self):
+        points = [{**p, "stiffness": None} for p in self.TIED]  # walls printed as arcs: no proxy
+        weights = optimize.measurable({"time_s": 3, "grams": 3, "stiffness": 3}, points[0])
+        self.assertEqual(weights, {"time_s": 3, "grams": 3})
+        self.assertEqual(optimize.recommend(points, weights, {})["pick"], "fast")
+        self.assertIsNone(optimize.recommend(points, {"time_s": 3, "grams": 3, "stiffness": 3}, {})["pick"])
+
 
 if __name__ == "__main__":
     unittest.main()

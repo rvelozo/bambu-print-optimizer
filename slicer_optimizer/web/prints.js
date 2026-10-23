@@ -69,7 +69,7 @@ async function load(app) {
 async function render(app) {
   await load(app);
   const sel = document.getElementById("p-run");
-  const runs = app.state.runs.filter((r) => r.status === "done" && (r.kind !== "search" || r.pinned))
+  const runs = app.state.runs.filter((r) => r.status === "done" && (r.kind !== "search" || r.pinned || r.saved_as?.length))
     .sort((a, b) => a.plate - b.plate || (a.kind === "baseline" ? -1 : 1));
   const keep = sel.value;
   sel.innerHTML = runs.map((r) => `<option value="${r.id}">Plate ${r.plate}: ${esc(r.label)} (Bambu says ${fmtTime(r.metrics.total_s)})</option>`).join("");

@@ -21,7 +21,8 @@ tests/test_quality.py checks both on test shapes: against the analytic step
 height, and against the overhang speeds Bambu Studio itself chose.
 
 Layer thickness comes from gcode.Analysis.layer_heights(), which leaves out the
-bridge lines' own height tag (0.4 mm for a thick bridge in a 0.2 mm layer).
+bridge and ironing lines' own height tags (0.4 mm for a thick bridge in a
+0.2 mm layer, 0.0075 mm for ironing).
 """
 
 from __future__ import annotations

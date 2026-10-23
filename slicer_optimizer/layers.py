@@ -22,8 +22,9 @@ from pathlib import Path
 
 from . import gcode, quality
 
-VERSION = 10
+VERSION = 11
 MERGE_WIDTH_MM = 0.02
+OUTLINE_CLOSE_MM = 1.0
 MERGE_SPEED_REL = 0.05
 EXT_FIELDS = ["x0", "y0", "x1", "y1", "width", "height", "speed", "flow", "time", "feature"]
 TRAVEL_FIELDS = ["x0", "y0", "x1", "y1", "time"]
@@ -84,6 +85,71 @@ def _weighted_percentile(values: list[tuple[float, float]], q: float) -> float:
     return values[-1][0]
 
 
+def outline_areas(a: gcode.Analysis) -> list[float | None]:
+    """Each layer's area inside its outer walls (mm², holes taken out).
+
+    An outer wall loop is a chain of Outer wall segments, with any Overhang wall
+    stretch of the same loop, each starting where the last ended; it closes within
+    OUTLINE_CLOSE_MM (the seam gap: 0.06 mm on the v7 parts). A loop inside an odd
+    number of larger ones is a hole. The loops are the walls' centre lines, so each
+    adds half its line width along its length: the part's edge is that far outside
+    an outer loop and that far inside a hole's. Bambu sizes lines so that a solid
+    layer extrudes this area x its height. None when a layer's loops don't close:
+    Bambu's arc moves (G2/G3, with arc fitting on) aren't toolpath segments here,
+    so a curved wall printed as arcs leaves gaps.
+    """
+    walls = {i for i, n in enumerate(a.features) if n in ("Outer wall", "Overhang wall")}
+    outer = {i for i, n in enumerate(a.features) if n == "Outer wall"}
+    chains: list[list[list]] = [[] for _ in a.layers]  # per layer: [points, has Outer wall, layer, edge mm²]
+    cur = None
+    for i in range(len(a.x0)):
+        if a.feat[i] not in walls:
+            cur = None
+            continue
+        start = (a.x0[i], a.y0[i])
+        if cur is None or cur[2] != a.layer[i] or cur[0][-1] != start:
+            cur = [[start], False, a.layer[i], 0.0]
+            chains[a.layer[i]].append(cur)
+        end = (a.x1[i], a.y1[i])
+        cur[0].append(end)
+        cur[1] = cur[1] or a.feat[i] in outer
+        cur[3] += math.dist(start, end) * a.width[i] / 2
+    out: list[float | None] = []
+    for layer_chains in chains:
+        loops = [(pts, edge) for pts, has_outer, _, edge in layer_chains if has_outer]  # overhang walls alone are inner walls
+        if any(math.dist(p[0], p[-1]) > OUTLINE_CLOSE_MM for p, _ in loops):
+            out.append(None)
+            continue
+        out.append(_enclosed([p for p, _ in loops]) + sum(edge for _, edge in loops))
+    return out
+
+
+def _enclosed(loops: list[list[tuple[float, float]]]) -> float:
+    """Area inside these closed polylines, even-odd: a loop inside an odd number of others is a hole."""
+    shapes = []
+    for p in loops:
+        twice = sum(p[k - 1][0] * p[k][1] - p[k][0] * p[k - 1][1] for k in range(len(p)))  # shoelace, closed
+        xs, ys = [q[0] for q in p], [q[1] for q in p]
+        shapes.append((abs(twice) / 2, (min(xs), min(ys), max(xs), max(ys)), p))
+    shapes.sort(key=lambda s: -s[0])
+    total = 0.0
+    for k, (area, _, p) in enumerate(shapes):
+        x, y = p[0]
+        depth = sum(1 for _, (x0, y0, x1, y1), q in shapes[:k] if x0 <= x <= x1 and y0 <= y <= y1 and _inside(x, y, q))
+        total += -area if depth % 2 else area
+    return total
+
+
+def _inside(x: float, y: float, poly: list[tuple[float, float]]) -> bool:
+    """Ray casting: is (x, y) inside the closed polygon?"""
+    c = False
+    for k in range(len(poly)):
+        (x0, y0), (x1, y1) = poly[k - 1], poly[k]
+        if (y0 > y) != (y1 > y) and x < (x1 - x0) * (y - y0) / (y1 - y0) + x0:
+            c = not c
+    return c
+
+
 def build(a: gcode.Analysis) -> tuple[dict, bytes]:
     fil = filament_info(a)
     cap = fil["max_flow"]
@@ -99,6 +165,7 @@ def build(a: gcode.Analysis) -> tuple[dict, bytes]:
         seams_by_layer[layer].append([round(a.seam_x[i], 2), round(a.seam_y[i], 2)])
 
     heights = a.layer_heights()
+    outlines = outline_areas(a)
     out = array("f")
     layers = []
     feature_totals: dict[int, list[float]] = {}  # feature -> [time, volume, length]
@@ -164,6 +231,7 @@ def build(a: gcode.Analysis) -> tuple[dict, bytes]:
             "p95_flow": round(_weighted_percentile(flows, 0.95), 3),
             "near_cap_s": round(near_cap_s, 2),
             "bbox": [round(bx0, 2), round(by0, 2), round(bx1, 2), round(by1, 2)] if merged else None,
+            "outline_mm2": None if outlines[li] is None else round(outlines[li], 2),
             "seams": seams_by_layer[li],
             "ext_offset": ext_off, "ext_count": merged,
             "travel_offset": tr_off, "travel_count": len(tr_by_layer[li]),

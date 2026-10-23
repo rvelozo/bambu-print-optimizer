@@ -13,7 +13,7 @@ import unittest
 import zipfile
 from pathlib import Path
 
-from slicer_optimizer import bambu
+from slicer_optimizer import bambu, layers, metrics
 from slicer_optimizer.project3mf import MODEL_SETTINGS, Project
 from slicer_optimizer.rules import Rules, check_settings
 from slicer_optimizer.trial import plan_changes, run_trial, save_variant
@@ -112,6 +112,28 @@ class V7Acceptance(unittest.TestCase):
         self.assertAlmostEqual(rails.total_s, 5018, delta=1)
         self.assertAlmostEqual(rails.grams, 56.85, delta=0.01)
         self.assertEqual(lid.support_s + rails.support_s, 0)
+
+    def test_stiffness_proxy_rises_with_infill_on_the_rails(self):
+        # Most of the rails' slab layers have sparse infill. A reference taken from the densest
+        # half of them moved with the infill and read 88.2 / 82.2 / 79.0 % at 5 / 15 / 25 %.
+        pr = Project(V7)
+        got = []
+        for density in ("5%", "15%", "25%"):
+            data = pr.build([p.change for p in plan_changes(pr, 2, [("sparse_infill_density", density)])])
+            got.append(metrics.stiffness_proxy(layers.load_or_build(bambu.slice_bytes(data, 2).folder, 2)))
+        self.assertLess(got[0], got[1])
+        self.assertLess(got[1], got[2])
+
+    def test_ironing_keeps_the_layer_height(self):
+        # Bambu tags ironing "; LAYER_HEIGHT: 0.0075". It covers the whole top, so it won the
+        # length vote: the lid's top layer read 0.0075 mm and its stiffness 73.3 % instead of 94.6 %.
+        pr = Project(V7)
+        data = pr.build([p.change for p in plan_changes(pr, 1, [("ironing_type", "top")])])
+        ironed = layers.load_or_build(bambu.slice_bytes(data, 1).folder, 1)
+        plain = layers.load_or_build(bambu.slice_bytes(pr.source_bytes(), 1).folder, 1)
+        self.assertGreater(ironed["feature_totals"]["Ironing"]["length_mm"], 0)
+        self.assertEqual({l["h"] for l in ironed["layers"] if l["ext_count"]}, {0.2})
+        self.assertAlmostEqual(metrics.stiffness_proxy(ironed), metrics.stiffness_proxy(plain), delta=0.001)
 
     @unittest.skipUnless(SLOW, "set SLICER_OPT_SLOW=1 to slice the panel")
     def test_panel_baseline(self):

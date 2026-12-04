@@ -5,9 +5,11 @@ or better looking, and see how each print setting changes your part. Every
 number comes from slicing the project with the slicer itself, so what you see
 is what the slicer would do.
 
-Version 2.0 adds Snapmaker Orca (the Snapmaker U1's slicer) and multi-color
-painted models: where each filament's plastic goes (the part, the prime tower,
-supports), and what color depth and prime volume would save.
+Version 2.0 adds Snapmaker Orca (the Snapmaker U1's slicer) and a Colors tab
+for models painted in several filaments: where each filament's plastic goes
+(the part, the prime tower, supports), what color depth, core filament and
+prime volume would save, measured by slicing, and a recommendation limited to
+the values your own test prints have shown to look right.
 
 You say what matters, for example "faster and lighter, but keep at least 90 %
 of the strength". The tool picks the settings worth trying on that plate,
@@ -55,7 +57,18 @@ Not affiliated with Bambu Lab or Snapmaker.
 
   ![Choosing a setting from a dropdown arranged like Bambu Studio's Process tab, with each setting's current value](docs/images/setting-picker.png)
 
-- **Save** any variant as a new `.3mf` to open in Bambu Studio.
+- **Spend less plastic on multi-color prints** (Colors tab). A painted model
+  can put a third of its plastic into the prime tower, and every painted color
+  runs to the middle of the part unless its depth is limited. The tab shows
+  where each filament goes, explains each adjustment with a picture (the same
+  layer as sliced now and with a color depth, drawn in the filaments' colors),
+  slices this plate with each value on its own, then the best ones together.
+  Values that save plastic but can spoil the look (a skin thin enough to let
+  the core show through, too little priming) are only recommended after you
+  record a test print that looked right. The tab makes that test plate from
+  your project's own printer, process and filaments: upright columns, one per
+  color depth, with bands of each color over the core.
+- **Save** any variant as a new `.3mf` to open in the slicer.
 - **Log real prints** (time, weight, outcome) and see how far Bambu's
   estimates are from your printer.
 
@@ -91,7 +104,9 @@ Basic. `tools/readme_screenshots.py` retakes them.
 
 ## Requirements
 
-- Bambu Studio. Tested with 02.08.04.57 and 02.08.02.61.
+- Bambu Studio (tested with 02.08.04.57 and 02.08.02.61) for Bambu Lab
+  projects, Snapmaker Orca (tested with 2.4.2) for Snapmaker U1 projects. The
+  app picks the slicer whose presets know the project's printer.
 - Python 3.10 or newer. No other packages.
 - macOS works out of the box. Windows and Linux need three settings (below)
   and haven't been tested yet; reports and fixes are welcome.
@@ -140,6 +155,9 @@ Tell the app where Bambu Studio is with three environment variables:
 | `BAMBU_STUDIO_PROFILES` | Bambu Studio's `resources/profiles` folder (its system presets) |
 | `BAMBU_STUDIO_VERSION` | Its version, for example `02.08.04.57` (slices are cached per version) |
 
+For Snapmaker Orca the same three are `SNAPMAKER_ORCA_CLI`, `SNAPMAKER_ORCA_PROFILES`
+and `SNAPMAKER_ORCA_VERSION`.
+
 Where these are depends on how Bambu Studio was installed; check your own
 install. Typical places:
 
@@ -184,6 +202,20 @@ Windows. `SLICER_OPT_DATA`, `SLICER_OPT_CACHE` and `SLICER_OPT_LOG` move them.
 - **Previews and time per layer** come from the G-code, through a port of Bambu
   Studio's own time estimator. It matches the slicer's totals to within 0.004 %,
   per feature to 0.03 %, on single- and multi-color plates.
+- **Snapmaker Orca projects** are sliced the way the Snapmaker Orca window
+  slices them: the window brings a project's settings up to date with the
+  installed presets before slicing, and the command line doesn't, so the app
+  passes it the same presets (`--uptodate`) and gets the window's numbers
+  (a painted owl: 441.70 g and 28h45m09s in the window, the same within the
+  slicer's run-to-run noise from the app; 462.24 g as the command line slices
+  the file as it is). Times and grams come from the G-code's own totals; the
+  split by feature, which Snapmaker Orca doesn't report, comes from the time
+  model, which gives its total to the second on the U1.
+- **Where the plastic goes** is counted from the toolpaths: each filament's
+  volume in the part, on the prime tower and in supports, times its density.
+  The totals match the slicer's per-filament grams. The paint is read from the
+  `.3mf` without slicing, so the tab knows which filament covers what share of
+  the surface and which layers have several colors.
 
 ## Command line
 
@@ -234,7 +266,14 @@ The app's features are also commands:
 Everything stays on your computer. The app listens only on 127.0.0.1 and has
 no login, so don't expose it to a network. It reads your `.3mf` files and
 never writes to them. A file dropped on the page is copied into the app's data
-folder. The 3D view loads three.js from cdn.jsdelivr.net.
+folder. The 3D view loads three.js from cdn.jsdelivr.net. Test print results
+are kept in `calibration.json` in the data folder, for every project.
+
+Snapmaker Orca's command line starts a Sentry crash-reporting session each
+time it slices, tagged with its version and a machine id (its source code, and
+the `sentry_init` lines in its log, show this). In its source, log reports are
+sent only with the privacy consent given in the Snapmaker Orca app. This app
+runs the slicer as it comes and changes neither.
 
 ## Tests
 
@@ -246,7 +285,9 @@ Integration tests slice reference projects with the installed Bambu Studio and
 check the time model against what it reports, and changes against numbers
 measured with 02.08.04.57 and 02.08.02.61; they run when `SLICER_OPT_V7` (and
 `SLICER_OPT_V6_DIR`, `SLICER_OPT_CIRCLE` for a multi-color project) point at
-them and skip otherwise. `SLICER_OPT_SLOW=1` adds the slow plates. Paths like
+them and skip otherwise. Snapmaker Orca's run when `SLICER_OPT_OWL` (a painted
+owl for the U1) and `SLICER_OPT_COLUMNS` (the column test plate made from it)
+point at them. `SLICER_OPT_SLOW=1` adds the slow plates. Paths like
 these can go in a git-ignored `.env.local` at the repository root, one
 `NAME=value` per line. The tests slice into their own cache
 (`slicer-optimizer-tests` next to the app's), never the app's.

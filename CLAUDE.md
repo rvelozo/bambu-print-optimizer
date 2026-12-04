@@ -40,12 +40,14 @@ multi-filament project) point at copies; otherwise they skip.
 | `slicer_optimizer/server.py` | Local web app (stdlib http.server): `Hub` (known and open projects, one shared `Worker`), `App` (one project file, its runs), routes |
 | `slicer_optimizer/launcher.py` | `slicer-opt open`: find or start the app in the background, open files in it, show them in the browser |
 | `macos/` | `make-app.sh` builds the "Slicer Optimizer" launcher app (AppleScript applet, 3mf Open With, icon from `render_icon.py`) |
-| `slicer_optimizer/web/` | Frontend: vanilla ES modules (app, layer view, charts, designer, section, 3D, prints), no build step |
+| `slicer_optimizer/web/` | Frontend: vanilla ES modules (app, layer view, charts, designer, section, 3D, prints, multicolor = the Colors tab), no build step |
 | `slicer_optimizer/catalog.json` | Goals and the settings the designer can search, with values and plain-language notes |
 | `slicer_optimizer/metrics.py` | Goal metrics per run (time, weight, cost, stiffness proxy, time at the flow cap) |
 | `slicer_optimizer/overview.py` | What a file is tuned for: its differences from the printer's default process (print-wide, objects, parts, filaments), the default rebuilt as a "reference" run, one-setting "revert" runs, the verdict |
 | `slicer_optimizer/paint.py` | Reads painted triangles (`paint_color`, the slicer's TriangleSelector encoding) from the 3MF without slicing: area per filament on sides / tops / bottoms, layers per color, predicted tool changes, base candidates; cached per file |
-| `slicer_optimizer/multicolor.py` | Server side of the Colors tab (`GET paint`, read in a background thread) |
+| `slicer_optimizer/multicolor.py` | Server side of the Colors tab: paint read in a background thread (`GET paint`); `ColorPlans` (`colorplans.json`): candidates per color knob, each sliced alone, then the best tested values together ("proven") and the best whatever the tests say ("any"); a done plan re-chooses when test records change (`records_sig`); routes `colors`, `calibration`, `testplate` |
+| `slicer_optimizer/calibration.py` | Test-print records (`DATA/calibration.json`, one file for every project): color depth per color over a core filament, prime volume per filament, per printer; `floor` = smallest good value with no failure at or above it |
+| `slicer_optimizer/testplate.py` | The color test plate: upright elliptical columns (one per depth, 0–3 mm, own `mmu_segmented_region_max_width`), a height zone per tested color, bands 8/2/1 mm wide, tick lines counting mm; the project's own `project_settings.config`; deterministic bytes |
 | `slicer_optimizer/quality.py` | Quality proxy from the toolpaths (steps on slopes, outer wall speed, speed over air, top surface), and its score against the current settings |
 | `slicer_optimizer/search.py` | Sensitivity and grid candidates, Pareto front, weighted-Chebyshev pick |
 | `slicer_optimizer/designer.py` | Server side of the designer: searches whose candidates are ordinary runs |
@@ -218,6 +220,30 @@ on a cold cache every trial waited behind its two slices (300 s timeout).
   consent.
 - Its bundle also has a `BBL` vendor folder: a project is Snapmaker's only when Bambu
   Studio lacks the printer and Snapmaker's own `Snapmaker` folder has it.
+
+## Colors tab notes (verified 2026-12-04)
+
+- The tab registers when the project has two or more filaments; Snapmaker
+  projects open on it (Overview, Optimize and Designer stay Bambu-only).
+- Color knobs (`catalog.json` `color_knobs`, merged into `search.KNOBS` so
+  labels work) never enter Optimize or Designer. `@base_filament` is the
+  object's `extruder` metadata, changed only where it already exists, refused
+  when a part sets its own (`project3mf._check_base_filament`).
+- An object that sets a color knob itself (a test plate's columns) is changed
+  per object (`context()["per_object"]`): a print-wide value doesn't reach it.
+- Values below the filaments' `filament_minimal_purge_on_wipe_tower` are left
+  out with that reason (the slicer would use the minimum instead).
+- The core filament is measured at the probe depth (2 mm, or the file's own)
+  and joins a combination only with that depth chosen and only if it saves
+  more than that depth alone. The owl's white core (321.57 g at 2 mm) loses to
+  brown (307.00 g).
+- Estimates use `analysis["build_s"]` (G-code reading time kept with the
+  analysis since 2026-12-04); an analysis loaded from an older cache reports
+  only its load time, so the per-slice estimate is low for it.
+- The generated test plate equals the hand-made column plate of 2026-12-03
+  mesh for mesh; from the owl's own settings it slices through the app to
+  4855 s (1h20m55s), 22.50 g, 80 tool changes, filament 1 4.47 g
+  (`tests/test_testplate.py`).
 
 ## Time model notes
 

@@ -87,6 +87,7 @@ async function render(app) {
   const [buf, an] = await Promise.all([app.api(`runs/${run.id}/bundle`), app.analysisOf(run)]);
   const { THREE } = ui.three;
   const head = new DataView(buf);
+  const stride = (an.ext_fields || []).length || 11;   // floats per extrusion segment
   const nLayers = head.getUint32(0, true);
   let off = 4, total = 0;
   const layers = [];
@@ -94,7 +95,7 @@ async function render(app) {
     const z = head.getFloat32(off, true), n = head.getUint32(off + 8, true);
     layers.push({ z, n, at: off + 12 });
     total += n;
-    off += 12 + n * 40;
+    off += 12 + n * stride * 4;
   }
   const pos = new Float32Array(total * 6), col = new Float32Array(total * 6);
   const starts = [];
@@ -103,9 +104,9 @@ async function render(app) {
   const cache = new Map();
   for (const [i, l] of layers.entries()) {
     starts[i] = v * 2;
-    const f = new Float32Array(buf, l.at, l.n * 10);
+    const f = new Float32Array(buf, l.at, l.n * stride);
     for (let k = 0; k < l.n; k++) {
-      const o = k * 10;
+      const o = k * stride;
       const name = an.features[f[o + 9]];
       let c = cache.get(name);
       if (!c) { color.set(featureColor(name)); c = [color.r, color.g, color.b]; cache.set(name, c); }

@@ -252,7 +252,7 @@ class ServerApi(unittest.TestCase):
         self.assertAlmostEqual(analysis["bambu_total_s"], lid["metrics"]["total_s"], delta=0.00005 * lid["metrics"]["total_s"])
         blob = self.get(f"{self.api}/runs/{lid['id']}/layer/7")
         n_ext, n_tr = struct.unpack("<II", blob[:8])
-        self.assertEqual(len(blob), 8 + 4 * (10 * n_ext + 5 * n_tr))
+        self.assertEqual(len(blob), 8 + 4 * (len(analysis["ext_fields"]) * n_ext + 5 * n_tr))
         self.assertEqual(n_ext, analysis["layers"][7]["ext_count"])
 
     def test_trial_through_the_api(self):

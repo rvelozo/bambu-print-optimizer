@@ -257,7 +257,8 @@ async function layerOf(run, index) {
   const key = `${run.id}:${index}`;
   if (!layerCache.has(key)) {
     if (layerCache.size > 40) layerCache.delete(layerCache.keys().next().value);
-    layerCache.set(key, parseLayer(await api(`runs/${run.id}/layer/${index}`)));
+    const an = await analysisOf(run);
+    layerCache.set(key, parseLayer(await api(`runs/${run.id}/layer/${index}`), (an && an.ext_fields || []).length || undefined));
   }
   return layerCache.get(key);
 }
@@ -334,15 +335,35 @@ async function renderLayers(a, b, aa, ab) {
   }
   view.set({ a: da, b: db, featuresA: aa.features, featuresB: ab ? ab.features : [], colorBy: state.colorBy,
              showTravel: state.showTravel, overlay: state.overlay && !!db, cap: aa.flow.cap,
-             seamsA: la.seams, seamsB: lb ? lb.seams : [], showSeams: state.showSeams });
+             seamsA: la.seams, seamsB: lb ? lb.seams : [], showSeams: state.showSeams,
+             filamentColors: filamentColors(aa) });
   $("cap-a").textContent = state.overlay && db ? `A (blue) and B (orange), ${fmtTime(la.time_s)} vs ${fmtTime(lb.time_s)}` : `A  ${fmtTime(la.time_s)} on this layer`;
   $("cap-b").textContent = lb ? `B  ${fmtTime(lb.time_s)} on this layer` : "";
   renderLegend(aa, la, ab && lb);
 }
 
+// slot (1-based) -> the filament's color, from the slicer's settings
+export function filamentColors(an) {
+  const out = {};
+  for (const f of (an && an.filament && an.filament.filaments) || []) if (f.colour) out[f.slot] = f.colour;
+  return out;
+}
+
 function renderLegend(aa, la, lb) {
   const box = $("legend");
   if (state.overlay && lb) { box.innerHTML = `<span><span class="sw" style="background:var(--a)"></span>A</span><span><span class="sw" style="background:var(--b)"></span>B</span>`; return; }
+  if (state.colorBy === "filament") {
+    const colors = filamentColors(aa);
+    const names = Object.fromEntries(((aa.filament && aa.filament.filaments) || []).map((f) => [f.slot, f.name]));
+    const on = la.visits || [];
+    box.innerHTML = on.length ? on.map((v) => {
+      const slot = v.tool + 1, mm3 = v.part + v.tower + v.support + (v.other || 0);
+      return `<span title="${escapeHtml(names[slot] || "")}"><span class="sw" style="background:${colors[slot] || "#ccc"}"></span>Filament ${slot}: ` +
+        `${mm3.toFixed(0)} mm³${v.tower ? `, ${Math.round(100 * v.tower / mm3)}% on the prime tower` : ""}</span>`;
+    }).join("") + `<span class="muted">in the order they print on this layer</span>`
+      : `<span class="muted">Nothing printed on this layer</span>`;
+    return;
+  }
   if (state.colorBy === "feature") {
     const roles = Object.entries(la.time_by_role).filter(([k]) => k !== "Undefined").sort((x, y) => y[1] - x[1]);
     const travel = la.time_by_role["Undefined"];
@@ -405,7 +426,7 @@ function renderFlow(aa, ab) {
   if (!aa.flow.cap) {
     const caps = (aa.filament.filaments || []).map((f) => `${f.max_flow ?? "none"} (filament ${f.slot})`).join(", ");
     $("flow-notes").innerHTML = aa.filament.caps_differ
-      ? `<p>The filaments on this plate have different flow caps: ${escapeHtml(caps)} mm³/s. Time near the cap isn't measured, because which filament prints each line isn't tracked yet.</p>`
+      ? `<p>The filaments on this plate have different flow caps: ${escapeHtml(caps)} mm³/s. Time near the cap is measured only when every filament on the plate has the same cap.</p>`
       : `<p>The filament profile sets no max volumetric speed, so there is no cap to compare against.</p>`;
     return;
   }

@@ -42,7 +42,7 @@ from .prints import ISSUES, OUTCOMES, PrintLog
 from .project3mf import Change, Project, ProjectError
 from .trial import PlannedChange, Trial, save_variant
 
-METRICS_VERSION = 12  # bump to recompute stored run metrics (from each run's own cached slice) on startup
+METRICS_VERSION = 13  # bump to recompute stored run metrics (from each run's own cached slice) on startup
 DATA = paths.data_dir()
 PACKAGE = Path(__file__).parent
 WEB = PACKAGE / "web"
@@ -384,8 +384,13 @@ class App:
             "support_s": round(support_s, 2), "noise_s": res.noise_s, "samples": res.samples,
             "tolerance_s": round(res.tolerance_s, 2), "wall_s": res.wall_s, "analysis_s": round(analysis_s, 2),
             "feature_s": {k: round(v, 2) for k, v in feature_s.items()}, "feature_s_from": feature_from,
-            "tool_changes": res.tool_changes, "layers": res.layers,
+            "tool_changes": res.tool_changes if res.tool_changes is not None else (analysis.get("filaments") or {}).get("tool_changes"),
+            "layers": res.layers,
             "filament_g": {str(k): round(v, 3) for k, v in res.filament_g.items()},
+            # where the plastic goes (counted from the toolpaths), for multi-filament plates
+            "tower_g": (analysis.get("filaments") or {}).get("tower_g"),
+            "support_g": (analysis.get("filaments") or {}).get("support_g"),
+            "part_g": (analysis.get("filaments") or {}).get("part_g"),
             "near_cap_s": analysis["flow"]["near_cap_s"] if analysis["flow"]["cap"] else None,
             "flow_cap": analysis["flow"]["cap"],
             "cost": None if (c := metrics.filament_cost(res, analysis["filament"])) is None else round(c, 3),
@@ -408,6 +413,9 @@ class App:
             plates.append({"index": p.index, "name": p.name, "objects": objs, "settings": p.settings,
                            "thumbnail": _thumbnail_name(pr.source_bytes(), p.index) is not None})
         uploaded = bool(meta.get("uploaded"))
+        colours = pr.print_settings.get("filament_colour") or []
+        filaments = [{"slot": i + 1, "name": n, "colour": colours[i] if i < len(colours) else None}
+                     for i, n in enumerate(pr.print_settings.get("filament_settings_id") or [])]
         return {"id": self.id, "name": meta.get("name") or pr.path.name, "path": str(pr.path),
                 "uploaded": uploaded, "save_dir": str(Path.home() / "Downloads") if uploaded else str(pr.path.parent),
                 "studio_version": pr.studio_version, "bambu_studio": pr.slicer.tag(), "dialogs": paths.MAC,
@@ -416,6 +424,7 @@ class App:
                 "application": pr.application,
                 "printer": pr.print_settings.get("printer_settings_id"),
                 "process": pr.print_settings.get("print_settings_id"), "plates": plates,
+                "filaments": filaments,
                 "modified": pr.modified_vs_system(), "disk": self.disk_state()}
 
     def runs_view(self) -> dict:

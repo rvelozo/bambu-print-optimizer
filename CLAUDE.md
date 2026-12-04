@@ -36,7 +36,7 @@ multi-filament project) point at copies; otherwise they skip.
 | `slicer_optimizer/rules.py` | Project rules from `<project>.rules.json` or `slicer-rules.json` next to the project |
 | `slicer_optimizer/trial.py` | Try changes on a plate, diagnose no-effect changes, save variants with provenance |
 | `slicer_optimizer/gcode.py` | G-code parser and a port of Bambu Studio's time estimator (GCodeProcessor.cpp, tag v02.08.04.57) |
-| `slicer_optimizer/layers.py` | Per-layer summaries and binary toolpaths for the browser, cached next to each slice |
+| `slicer_optimizer/layers.py` | Per-layer summaries and binary toolpaths for the browser, cached next to each slice; each segment carries its tool (VERSION 13), and `analysis["filaments"]` says where each filament's plastic goes (part / prime tower / supports / start G-code priming), per layer as `visits` in print order |
 | `slicer_optimizer/server.py` | Local web app (stdlib http.server): `Hub` (known and open projects, one shared `Worker`), `App` (one project file, its runs), routes |
 | `slicer_optimizer/launcher.py` | `slicer-opt open`: find or start the app in the background, open files in it, show them in the browser |
 | `macos/` | `make-app.sh` builds the "Slicer Optimizer" launcher app (AppleScript applet, 3mf Open With, icon from `render_icon.py`) |

@@ -1,4 +1,5 @@
 import gzip
+from array import array
 import hashlib
 import math
 import os
@@ -340,6 +341,35 @@ class SnapmakerOrcaTest(unittest.TestCase):
 
     def test_gzip_reads_the_same(self):
         self.assertAlmostEqual(self.run_body(self.BODY).total_s, self.run_body(self.BODY, gz=True).total_s, places=9)
+
+    def test_where_each_filaments_plastic_goes(self):
+        body = (";TYPE:Custom\nM83\nT0\nG1 X0 Y0 F6000\nG1 X5 Y0 E0.1\n"           # priming line: "other"
+                ";LAYER_CHANGE\n;Z:0.2\n;HEIGHT:0.2\n;TYPE:Outer wall\n;WIDTH:0.42\nG1 X10 Y0 E1\n"
+                ";TYPE:Support\nG1 X10 Y5 E0.5\nT1\n;TYPE:Prime tower\nG1 X20 Y5 E2\n"
+                ";TYPE:Outer wall\nG1 X20 Y10 E0.25\n"
+                ";LAYER_CHANGE\n;Z:0.4\n;HEIGHT:0.2\n;TYPE:Outer wall\nG1 X10 Y10 E1\nT0\n"
+                ";TYPE:Prime tower\nG1 X10 Y20 E0.3\n;TYPE:Outer wall\nG1 X0 Y20 E1\n")
+        a = self.run_body(body.replace("; total filament change = 2", ""))
+        an, blob = layers.build(a)
+        area = math.pi * (1.75 / 2) ** 2 / 1000 * 1.24       # mm of filament to g at the default density (rounded to mg)
+        use = {f["slot"]: f for f in an["filaments"]["by_filament"]}
+        self.assertAlmostEqual(use[1]["part_g"], (1 + 1) * area, delta=0.0006)
+        self.assertAlmostEqual(use[1]["support_g"], 0.5 * area, delta=0.0006)
+        self.assertAlmostEqual(use[1]["tower_g"], 0.3 * area, delta=0.0006)
+        self.assertAlmostEqual(use[1]["other_g"], 0.1 * area, delta=0.0006)
+        self.assertAlmostEqual(use[2]["tower_g"], 2 * area, delta=0.0006)
+        self.assertEqual((use[1]["layers"], use[2]["layers"]), (2, 2))
+        # filament 2 put 2 mm on the tower and 0.25 in the part on layer 1, then 1 in the part on layer 2
+        self.assertEqual(use[2]["visits_more_tower_than_part"], 1)
+        self.assertEqual([v["tool"] for v in an["layers"][1]["visits"]], [0, 1])
+        self.assertEqual([v["tool"] for v in an["layers"][2]["visits"]], [1, 0])
+        self.assertEqual(an["filaments"]["tool_changes"], 2)
+        # every segment carries its tool, as the last of its ext_fields
+        self.assertEqual(an["ext_fields"][-1], "tool")
+        stride = len(an["ext_fields"])
+        floats = array("f")
+        floats.frombytes(blob[an["layers"][1]["ext_offset"] * 4:(an["layers"][1]["ext_offset"] + an["layers"][1]["ext_count"] * stride) * 4])
+        self.assertEqual([int(floats[k * stride + stride - 1]) for k in range(an["layers"][1]["ext_count"])], [0, 0, 1, 1])
 
     def test_bambu_gcode_keeps_bambus_estimator(self):
         self.assertEqual(gcode.producer(write(self.tmp.name, "M83\n")), "bambu")

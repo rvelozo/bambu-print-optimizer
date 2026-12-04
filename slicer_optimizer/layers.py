@@ -4,13 +4,18 @@ Built once per slice from its G-code (gcode.analyze) and stored next to the
 slice in the cache as analysis-v{VERSION}.json and layers-v{VERSION}.bin.
 
 Binary layout: for each layer, extrusion segments then travel moves, float32
-little-endian. An extrusion segment is EXT_FIELDS (10 floats); a travel move is
-TRAVEL_FIELDS (5 floats). analysis["layers"][i] gives offsets and counts.
-Consecutive collinear segments with the same feature and height, and width and
-speed within MERGE_WIDTH_MM / MERGE_SPEED_REL, are merged: time and volume add
-up, width and speed become length-weighted averages. Bambu splits overhang
-walls into many tiny segments with slightly different speeds; merging them
-keeps the panel's ~500k raw segments browser-sized without changing totals.
+little-endian. An extrusion segment is EXT_FIELDS (11 floats; readers take the
+count from analysis["ext_fields"]); a travel move is TRAVEL_FIELDS (5 floats).
+analysis["layers"][i] gives offsets and counts. Consecutive collinear segments
+with the same feature, tool and height, and width and speed within
+MERGE_WIDTH_MM / MERGE_SPEED_REL, are merged: time and volume add up, width and
+speed become length-weighted averages. Bambu splits overhang walls into many
+tiny segments with slightly different speeds; merging them keeps the panel's
+~500k raw segments browser-sized without changing totals.
+
+Multi-filament plates also get where each filament's plastic goes: into the
+part, the prime tower or supports, per layer and in total, in the order the
+tools print on each layer ("visits"), and the tool changes.
 """
 
 from __future__ import annotations
@@ -22,11 +27,15 @@ from pathlib import Path
 
 from . import gcode, quality
 
-VERSION = 12
+VERSION = 13
 MERGE_WIDTH_MM = 0.02
 OUTLINE_CLOSE_MM = 1.0
 MERGE_SPEED_REL = 0.05
-EXT_FIELDS = ["x0", "y0", "x1", "y1", "width", "height", "speed", "flow", "time", "feature"]
+EXT_FIELDS = ["x0", "y0", "x1", "y1", "width", "height", "speed", "flow", "time", "feature", "tool"]
+TOWER = ("Prime tower",)
+SUPPORT = ("Support", "Support interface", "Support transition")
+OTHER = ("Custom", "Undefined")  # the start G-code's priming lines and other machine moves
+KINDS = ("part", "tower", "support", "other")
 TRAVEL_FIELDS = ["x0", "y0", "x1", "y1", "time"]
 
 
@@ -37,15 +46,19 @@ def _list(cfg: dict, key: str) -> list[str]:
 
 
 def filament_info(a: gcode.Analysis) -> dict:
-    """The filaments the plate uses (the header's "filament: 1,6,7" lists their slots).
+    """The filaments the plate uses (Bambu's header "filament: 1,6,7" lists their slots; Snapmaker
+    Orca's lists the filament used per slot, 0 for the slots it doesn't use).
 
     Plate-level values (flow cap, cost, density) are given only when every filament
     on the plate shares them; "filaments" has each one's own values.
     """
     cfg = a.config
     try:
-        slots = [int(x) - 1 for x in str(a.header.get("filament", "1")).split(",") if x.strip()] or [0]
-    except ValueError:
+        if "filament" not in a.header and a.header.get("filament_mm_each"):
+            slots = [i for i, mm in enumerate(a.header["filament_mm_each"]) if mm > 0] or [0]
+        else:
+            slots = [int(x) - 1 for x in str(a.header.get("filament", "1")).split(",") if x.strip()] or [0]
+    except (ValueError, TypeError):
         slots = [0]
 
     def pick(key, slot, cast=float):
@@ -59,7 +72,8 @@ def filament_info(a: gcode.Analysis) -> dict:
 
     fils = [{"slot": s + 1, "name": pick("filament_settings_id", s, str),
              "max_flow": pick("filament_max_volumetric_speed", s), "density": pick("filament_density", s),
-             "cost_per_kg": pick("filament_cost", s), "type": pick("filament_type", s, str)} for s in slots]
+             "cost_per_kg": pick("filament_cost", s), "type": pick("filament_type", s, str),
+             "colour": pick("filament_colour", s, str)} for s in slots]
 
     def shared(key):
         vals = {f[key] for f in fils}
@@ -70,6 +84,36 @@ def filament_info(a: gcode.Analysis) -> dict:
     return {"slot": fils[0]["slot"], "name": " + ".join(names) or None, "type": " + ".join(types) or None,
             "max_flow": shared("max_flow"), "density": shared("density"), "cost_per_kg": shared("cost_per_kg"),
             "caps_differ": len({f["max_flow"] for f in fils}) > 1, "filaments": fils}
+
+
+def _percentile_of_arrays(values, weight, q: float, bins: int = 4096) -> float:
+    """_weighted_percentile of (values[i], weight(i)) without sorting them all: a histogram finds
+    the bin the percentile falls in, and only that bin is sorted. Same result, far less memory
+    (3.3 million segments on a painted figurine)."""
+    n = len(values)
+    if not n:
+        return 0.0
+    lo, hi = min(values), max(values)
+    if hi <= lo:
+        return lo
+    scale = bins / (hi - lo)
+    hist = [0.0] * (bins + 1)
+    total = 0.0
+    for i in range(n):
+        w = weight(i)
+        hist[int((values[i] - lo) * scale)] += w
+        total += w
+    target, acc, b = q * total, 0.0, 0
+    for b in range(bins + 1):
+        if acc + hist[b] >= target:
+            break
+        acc += hist[b]
+    inside = sorted((values[i], weight(i)) for i in range(n) if int((values[i] - lo) * scale) == b)
+    for v, w in inside:
+        acc += w
+        if acc >= target:
+            return v
+    return inside[-1][0] if inside else hi
 
 
 def _weighted_percentile(values: list[tuple[float, float]], q: float) -> float:
@@ -168,6 +212,10 @@ def build(a: gcode.Analysis) -> tuple[dict, bytes]:
     out = array("f")
     layers = []
     feature_totals: dict[int, list[float]] = {}  # feature -> [time, volume, length]
+    kind_of = [("tower" if n in TOWER else "support" if n in SUPPORT else "other" if n in OTHER else "part")
+               for n in a.features]
+    tool_totals: dict[int, dict[str, float]] = {}  # tool -> {kind: mm³}
+    has_tools = len(a.tool) == len(a.x0)
     raw_segments = merged_segments = 0
     for li in range(n_layers):
         ext_off = len(out)
@@ -177,10 +225,17 @@ def build(a: gcode.Analysis) -> tuple[dict, bytes]:
         merged = 0
         bx0 = by0 = math.inf
         bx1 = by1 = -math.inf
-        cur = None  # [x0,y0,x1,y1,w,h,speed,flow,time,feat, vol]
+        visits: list[dict] = []  # the tools in the order they print on this layer, with what each puts where
+        cur = None  # [x0,y0,x1,y1,w,h,speed,flow,time,feat, vol, tool]
         for i in ext_by_layer[li]:
             x0, y0, x1, y1 = a.x0[i], a.y0[i], a.x1[i], a.y1[i]
             w, h, v, q, t, f, vol = a.width[i], a.height[i], a.speed[i], a.flow[i], a.time[i], a.feat[i], a.volume[i]
+            tool = a.tool[i] if has_tools else gcode.NO_TOOL
+            if not visits or visits[-1]["tool"] != tool:
+                visits.append({"tool": tool, "part": 0.0, "tower": 0.0, "support": 0.0, "other": 0.0})
+            visits[-1][kind_of[f]] += vol
+            tt = tool_totals.setdefault(tool, {"part": 0.0, "tower": 0.0, "support": 0.0, "other": 0.0})
+            tt[kind_of[f]] += vol
             seg_len = math.hypot(x1 - x0, y1 - y0)
             raw_segments += 1
             bx0 = min(bx0, x0, x1); by0 = min(by0, y0, y1)
@@ -194,7 +249,7 @@ def build(a: gcode.Analysis) -> tuple[dict, bytes]:
             ft[0] += t
             ft[1] += vol
             ft[2] += seg_len
-            if (cur is not None and cur[9] == f and abs(cur[4] - w) < MERGE_WIDTH_MM and abs(cur[5] - h) < 1e-3
+            if (cur is not None and cur[9] == f and cur[11] == tool and abs(cur[4] - w) < MERGE_WIDTH_MM and abs(cur[5] - h) < 1e-3
                     and abs(cur[6] - v) <= MERGE_SPEED_REL * max(cur[6], v) and cur[2] == x0 and cur[3] == y0):
                 dx1, dy1 = cur[2] - cur[0], cur[3] - cur[1]
                 dx2, dy2 = x1 - x0, y1 - y0
@@ -212,7 +267,7 @@ def build(a: gcode.Analysis) -> tuple[dict, bytes]:
             if cur is not None:
                 out.extend(_finish(cur))
                 merged += 1
-            cur = [x0, y0, x1, y1, w, h, v, q, t, f, vol]
+            cur = [x0, y0, x1, y1, w, h, v, q, t, f, vol, tool]
         if cur is not None:
             out.extend(_finish(cur))
             merged += 1
@@ -234,12 +289,14 @@ def build(a: gcode.Analysis) -> tuple[dict, bytes]:
             "seams": seams_by_layer[li],
             "ext_offset": ext_off, "ext_count": merged,
             "travel_offset": tr_off, "travel_count": len(tr_by_layer[li]),
+            "visits": [{"tool": vi["tool"], **{k: round(vi[k], 2) for k in KINDS}} for vi in visits],
         })
 
-    xs = [v for arr in (a.x0, a.x1) for v in arr]
-    ys = [v for arr in (a.y0, a.y1) for v in arr]
-    bbox = [min(xs), min(ys), max(xs), max(ys)] if xs else [0, 0, 1, 1]
-    all_flow = sorted(zip(a.flow, (math.hypot(a.x1[i] - a.x0[i], a.y1[i] - a.y0[i]) for i in range(len(a.flow)))))
+    if len(a.x0):
+        bbox = [min(min(a.x0), min(a.x1)), min(min(a.y0), min(a.y1)), max(max(a.x0), max(a.x1)), max(max(a.y0), max(a.y1))]
+    else:
+        bbox = [0, 0, 1, 1]
+    seg_len_of = lambda i: math.hypot(a.x1[i] - a.x0[i], a.y1[i] - a.y0[i])  # noqa: E731
     analysis = {
         "version": VERSION,
         "ext_fields": EXT_FIELDS, "travel_fields": TRAVEL_FIELDS,
@@ -257,9 +314,10 @@ def build(a: gcode.Analysis) -> tuple[dict, bytes]:
                            for f, (t, vol, ln) in feature_totals.items()},
         "extruded_mm": round(a.extruded_mm, 3),
         "header_filament_mm": a.header.get("filament_mm"),
-        "flow": {"cap": cap, "p95": round(_weighted_percentile(list(all_flow), 0.95), 3),
+        "flow": {"cap": cap, "p95": round(_percentile_of_arrays(a.flow, seg_len_of, 0.95), 3),
                  "max": round(max(a.flow, default=0.0), 3),
                  "near_cap_s": round(sum(l["near_cap_s"] for l in layers), 2)},
+        "filaments": _filament_use(a, fil, tool_totals, layers),
         "segments": {"raw": raw_segments, "merged": merged_segments, "travel": len(a.tx0)},
         "quality": quality.measure(a),
         "layers": layers,
@@ -268,10 +326,49 @@ def build(a: gcode.Analysis) -> tuple[dict, bytes]:
 
 
 def _finish(cur: list) -> tuple:
-    x0, y0, x1, y1, w, h, v, q, t, f, vol = cur
+    x0, y0, x1, y1, w, h, v, q, t, f, vol, tool = cur
     seg_len = math.hypot(x1 - x0, y1 - y0)
     flow = vol * v / seg_len if seg_len > 0 else q
-    return (x0, y0, x1, y1, w, h, v, flow, t, float(f))
+    return (x0, y0, x1, y1, w, h, v, flow, t, float(f), float(tool))
+
+
+def _filament_use(a: gcode.Analysis, fil: dict, tool_totals: dict[int, dict[str, float]], layers: list[dict]) -> dict:
+    """Where each filament's plastic goes, counted from the toolpaths: grams into the part, the prime
+    tower, supports and other (the start G-code's priming lines), the layers it prints on, its visits
+    (one per layer it prints on, more if it comes back), and the visits that put less into the part
+    than into the tower. "slicer_g" is the slicer's own total for the slot, to check the count against
+    (Bambu's also has the flushed plastic, which isn't a toolpath)."""
+    density = {f["slot"]: f["density"] for f in fil.get("filaments", [])}
+    colour = {f["slot"]: f.get("colour") for f in fil.get("filaments", [])}
+    name = {f["slot"]: f.get("name") for f in fil.get("filaments", [])}
+    each_g = a.header.get("filament_g_each") or []
+    slots_listed = [f["slot"] for f in fil.get("filaments", [])]
+    out = []
+    for tool, kinds in sorted(tool_totals.items()):
+        if tool == gcode.NO_TOOL:
+            continue
+        slot = tool + 1
+        d = density.get(slot) or 1.24
+        on_layers = [l["index"] for l in layers if l["index"] > 0 and any(v["tool"] == tool for v in l["visits"])]
+        visits = [v for l in layers if l["index"] > 0 for v in l["visits"] if v["tool"] == tool]
+        if "filament" in a.header:   # Bambu: one value per filament the header lists
+            k = slots_listed.index(slot) if slot in slots_listed else -1
+            slicer_g = each_g[k] if 0 <= k < len(each_g) else None
+        else:                        # Snapmaker Orca: one value per slot
+            slicer_g = each_g[tool] if tool < len(each_g) else None
+        out.append({
+            "slot": slot, "name": name.get(slot), "colour": colour.get(slot), "density": density.get(slot),
+            **{f"{k}_g": round(kinds[k] * d / 1000, 3) for k in KINDS},
+            "grams": round(sum(kinds.values()) * d / 1000, 3),
+            "slicer_g": slicer_g,
+            "layers": len(on_layers), "first_layer": on_layers[0] if on_layers else None,
+            "last_layer": on_layers[-1] if on_layers else None,
+            "visits": len(visits),
+            "visits_more_tower_than_part": sum(1 for v in visits if v["part"] < v["tower"]),
+        })
+    return {"tool_changes": a.tool_changes, "by_filament": out,
+            "tower_g": round(sum(f["tower_g"] for f in out), 3), "support_g": round(sum(f["support_g"] for f in out), 3),
+            "part_g": round(sum(f["part_g"] for f in out), 3), "other_g": round(sum(f["other_g"] for f in out), 3)}
 
 
 def paths(folder: Path, plate: int) -> tuple[Path, Path, Path]:

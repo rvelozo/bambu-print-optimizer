@@ -3,14 +3,14 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "bambu-print-optimizer"
-version = "0.1.0"
-description = "Optimize Bambu Studio projects for speed, weight, strength or cost, and see how each setting changes your part, with numbers from real slices."
+name = "slicer-optimizer"
+version = "2.0.0"
+description = "Optimize Bambu Studio and Snapmaker Orca projects for speed, weight, strength, cost or multi-color waste, and see how each setting changes your part, with numbers from real slices."
 readme = "README.md"
 requires-python = ">=3.10"
 license = "AGPL-3.0-only"
 license-files = ["LICENSE"]
-keywords = ["3d-printing", "bambu-studio", "slicer", "optimization", "g-code"]
+keywords = ["3d-printing", "bambu-studio", "snapmaker", "orcaslicer", "multi-color", "slicer", "optimization", "g-code"]
 classifiers = [
     "Programming Language :: Python :: 3",
     "Operating System :: MacOS",
@@ -25,4 +25,4 @@ slicer-opt = "slicer_optimizer.cli:main"
 packages = ["slicer_optimizer"]
 
 [tool.setuptools.package-data]
-slicer_optimizer = ["catalog.json", "settings_layout.json", "web/*"]
+slicer_optimizer = ["catalog.json", "settings_layout.json", "snapmaker_option_kinds.json", "web/*"]

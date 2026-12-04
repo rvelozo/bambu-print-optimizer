@@ -1,4 +1,4 @@
-# bambu-print-optimizer (package `slicer_optimizer`, command `slicer-opt`)
+# Slicer Optimizer (package `slicer_optimizer`, command `slicer-opt`)
 
 Measures Bambu Studio print settings with the real slicer: reads a `.3mf`
 project, applies setting changes to a copy, slices it with the Bambu Studio CLI,
@@ -29,7 +29,10 @@ multi-filament project) point at copies; otherwise they skip.
 | `slicer_optimizer/project3mf.py` | Read/write print-wide (`Metadata/project_settings.config`, JSON) and per-object (`Metadata/model_settings.config`, XML) settings |
 | `slicer_optimizer/presets.py` | System presets from the app bundle (`Contents/Resources/profiles/<vendor>/<kind>/*.json`, resolved through `inherits`) |
 | `slicer_optimizer/paths.py` | Where Bambu Studio and the app's folders are per OS; `BAMBU_STUDIO_CLI/PROFILES/VERSION` and `SLICER_OPT_DATA/CACHE/LOG` override |
-| `slicer_optimizer/bambu.py` | CLI runner and cache (`paths.cache_dir()`) |
+| `slicer_optimizer/slicers.py` | The two slicers (Bambu Studio, Snapmaker Orca): where each is, its tag, which one a project belongs to |
+| `slicer_optimizer/slicing.py` | CLI runner and cache (`paths.cache_dir()`), one slice at a time per machine; was `bambu.py` before 2.0 |
+| `slicer_optimizer/rebase.py` | Snapmaker projects sliced as the app opens them: `--uptodate` with flattened system presets |
+| `slicer_optimizer/snapmaker_option_kinds.json` | Which settings a Snapmaker process / filament / printer preset holds (from its source; `tools/extract_option_kinds.py`) |
 | `slicer_optimizer/rules.py` | Project rules from `<project>.rules.json` or `slicer-rules.json` next to the project |
 | `slicer_optimizer/trial.py` | Try changes on a plate, diagnose no-effect changes, save variants with provenance |
 | `slicer_optimizer/gcode.py` | G-code parser and a port of Bambu Studio's time estimator (GCodeProcessor.cpp, tag v02.08.04.57) |
@@ -139,7 +142,7 @@ on a cold cache every trial waited behind its two slices (300 s timeout).
   move most; grams identical). With 02.08.02.61 (2026-10-23): lid 8663.40 s
   four times and rails 5001.77 / 5001.77 / 5001.70 / 5001.77 s on a quiet
   machine, but while other slices ran at the same time the lid's two baseline
-  slices differed by 2.74 s and the rails' by 2.88 s (4998.89 / 5001.77). `bambu.py` keeps every real slice as a sample,
+  slices differed by 2.74 s and the rails' by 2.88 s (4998.89 / 5001.77). `slicing.py` keeps every real slice as a sample,
   trials slice the baseline twice, and differences inside the measured noise
   (3× the spread, at least 0.2 % of the time) count as no change.
 - `project_settings.config` re-serializes byte-for-byte as
@@ -174,6 +177,45 @@ on a cold cache every trial waited behind its two slices (300 s timeout).
   file says 600, and Bambu doesn't count it as a change.
 - The machine preset's `default_print_profile` names the printer's default
   process ("0.20mm Standard @BBL P2S", "0.30mm Standard @BBL P2S 0.6 nozzle").
+
+## Snapmaker Orca facts (verified 2026-12-03/04, 2.4.2 on macOS)
+
+- Same flags as Bambu Studio (`--slice N --outputdir DIR file.3mf`) plus `--datadir`;
+  `slicing.py` gives it a folder of the app's own so the user's settings are never read
+  or written. It writes `plate_N.gcode` without `--export-3mf`; a missing plate exits 254
+  ("invalid plate id"). No `result.json` on macOS (`record_exit_reson` is Linux-only and
+  has no predictions): totals come from the G-code's end (`; estimated printing time
+  (normal mode) = 1d 4h 45m 9s`, `; filament used [g] = a, b, ...` one per slot,
+  `; total filament change = N` is the prime tower's count, `; total layers count`),
+  stored as the `measured` record in meta.json.
+- The app re-bases a project when it opens it: system presets (named by `inherits_group`,
+  renamed presets via `renamed_from`) plus the built-in defaults of keys no preset names,
+  except the keys in `different_settings_to_system`. The CLI does the same only with
+  `--uptodate --uptodate-settings "machine;process" --uptodate-filaments "f1;..."` and
+  files named exactly as the project names them (it checks); without them it looks in
+  `profiles/BBL/*_full/` and changes nothing. `update_full_config` overwrites every key in
+  the files, so each file holds only its own kind of key (`snapmaker_option_kinds.json`)
+  and each filament file carries the slot's color. Owl (saved by 2.4.0): as the file has
+  it 462.24 g / 1d 5h 35m 19s; the app 441.70 g / 1d 4h 45m 9s; re-based CLI 441.70–442.02 g
+  / 1d 4h 45m 7s–41s over four runs (tree supports vary run to run).
+- `overhang_totally_speed` (and `smooth_coefficient`, `silent_mode`, `filament_load_time`,
+  `filament_unload_time`) are in `handle_legacy`'s ignore list: a value in a file is
+  dropped and the built-in default applies (10 for that speed).
+- Per-variant lists have two entries (`printer_flow_support` standard, high_flow);
+  `nozzle_volume_type` picks the active one.
+- Its estimator differs from Bambu's in ways `gcode.py` follows when the G-code says
+  "; generated by": per-axis (PrusaSlicer) jerk junction, extra time added to the oldest
+  queued move and dropped with fewer than two queued, `machine_tool_change_time` per
+  change (5 s on the U1; the first change from tool 0 usually lands with an empty queue
+  and costs nothing), Klipper `SET_VELOCITY_LIMIT ACCEL=` for print and travel, travel
+  limited by the extruding maximum, the centripetal limit at the printing acceleration.
+  Matches the header to the second: column plate 4855.34 s vs 4855, owl 103,540.15 vs
+  103,541 (single-precision sums; the exact sum is 97 s higher).
+- Every run of its command line starts a session with Snapmaker's crash reporter (Sentry,
+  tagged with a machine id), as the app does; log reports are gated by the app's privacy
+  consent.
+- Its bundle also has a `BBL` vendor folder: a project is Snapmaker's only when Bambu
+  Studio lacks the printer and Snapmaker's own `Snapmaker` folder has it.
 
 ## Time model notes
 

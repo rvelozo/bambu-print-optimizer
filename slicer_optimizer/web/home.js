@@ -31,7 +31,7 @@ function render() {
   signature = sig;
   const list = $("recent");
   if (!data.projects.length) {
-    list.innerHTML = `<li class="recent-empty muted">No projects yet. Choose a .3mf that Bambu Studio saved; the app slices each plate and lets you compare settings.</li>`;
+    list.innerHTML = `<li class="recent-empty muted">No projects yet. Choose a .3mf that Bambu Studio or Snapmaker Orca saved; the app slices each plate and lets you compare settings.</li>`;
     return;
   }
   list.innerHTML = "";
@@ -65,9 +65,10 @@ async function refresh() {
   } catch (e) {
     return;
   }
-  $("app-meta").textContent = data.bambu_studio
-    ? `Measures Bambu Studio settings by slicing them, with Bambu Studio ${data.bambu_studio}.`
-    : `Bambu Studio wasn't found at ${data.bambu_cli}, so nothing can be sliced: ${data.setup_hint}.`;
+  const found = (data.slicers || []).filter((x) => x.installed);
+  $("app-meta").textContent = found.length
+    ? `Measures print settings by slicing them, with ${found.map((x) => `${x.name} ${x.version}`).join(" and ")}.`
+    : `Neither Bambu Studio nor Snapmaker Orca was found, so nothing can be sliced: ${(data.slicers || []).map((x) => x.hint).join("; ") || data.setup_hint}.`;
   $("pick").hidden = !data.dialogs;  // the native Open dialog is macOS only; paste or drop elsewhere
   renderBanner();
   render();

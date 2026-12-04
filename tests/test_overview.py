@@ -4,13 +4,13 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from slicer_optimizer import bambu, overview, presets
+from slicer_optimizer import slicing, overview, presets
 from slicer_optimizer.project3mf import Change, Project
 
 from . import shapes
 
 HAVE_PROFILES = presets.resolve("process", shapes.PROCESS) is not None
-HAVE_CLI = bambu.cli_path().exists()
+HAVE_CLI = slicing.cli_path().exists()
 
 
 def as_changes(diff):
@@ -80,8 +80,8 @@ class AgainstTheDefault(unittest.TestCase):
         left = overview.differences(rebuilt, 1)
         self.assertEqual([r["key"] for r in left["rows"]], ["brim_type"])  # kept as the file has it
         same_brim = Project("b.3mf", data=self.default.build([Change("brim_type", "no_brim")]))
-        a = bambu.slice_bytes(rebuilt.source_bytes(), 1)
-        b = bambu.slice_bytes(same_brim.source_bytes(), 1)
+        a = slicing.slice_bytes(rebuilt.source_bytes(), 1)
+        b = slicing.slice_bytes(same_brim.source_bytes(), 1)
         self.assertAlmostEqual(a.total_s, b.total_s, delta=0.01)
         self.assertAlmostEqual(a.grams, b.grams, delta=0.001)
 

@@ -14,7 +14,7 @@ import math
 import subprocess
 from pathlib import Path
 
-from slicer_optimizer import bambu, presets
+from slicer_optimizer import slicing, presets
 
 MACHINE = "Bambu Lab P2S 0.4 nozzle"
 PROCESS = "0.20mm Standard @BBL P2S"
@@ -78,7 +78,7 @@ def project(name: str, tris, folder: Path) -> Path:
     for kind, preset in (("machine", MACHINE), ("process", PROCESS), ("filament", FILAMENT)):
         files[kind] = folder / f"{kind}.json"
         files[kind].write_text(json.dumps(presets.standalone(kind, preset)))  # the CLI doesn't follow inherits
-    cmd = [str(bambu.cli_path()), "--outputdir", str(folder), "--load-settings", f"{files['machine']};{files['process']}",
+    cmd = [str(slicing.cli_path()), "--outputdir", str(folder), "--load-settings", f"{files['machine']};{files['process']}",
            "--load-filaments", str(files["filament"]), "--arrange", "1", "--export-3mf", f"{name}.3mf", str(stl)]
     subprocess.run(cmd, cwd=folder, check=True, capture_output=True)
     return folder / f"{name}.3mf"

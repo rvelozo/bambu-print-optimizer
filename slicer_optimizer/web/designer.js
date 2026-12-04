@@ -44,6 +44,9 @@ function parseHM(text) {
 }
 
 function start(app) {
+  // Bambu Studio projects only for now: these tabs try the single-color settings, and how Snapmaker Orca
+  // stores their two-value (standard / high flow) lists per object isn't verified. Colors covers U1 projects.
+  if (app.state.project.slicer && app.state.project.slicer.id !== "bambu") return;
   const section = app.registerTab("designer", "Designer", () => render(app));
   section.innerHTML = `
     <div class="designer">

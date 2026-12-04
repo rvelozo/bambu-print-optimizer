@@ -172,3 +172,57 @@ class OneLineModelSettingsTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SnapmakerProjectTest(unittest.TestCase):
+    """A U1 project: its per-variant lists, and print-wide changes the re-base would undo."""
+
+    class Presets:
+        from slicer_optimizer import slicers as _slicers
+        slicer = _slicers.SNAPMAKER
+        found = True
+        process = {"prime_volume": "45", "sparse_infill_density": "15%", "outer_wall_speed": "200"}
+        printer = {"nozzle_diameter": ["0.4"], "machine_tool_change_time": "5"}
+        filaments = [{"filament_minimal_purge_on_wipe_tower": ["15"]}] * 4
+
+        def group(self, key):
+            if key in self.process:
+                return "process"
+            if key in self.printer:
+                return "printer"
+            return "filament" if key.startswith("filament_") else None
+
+        def process_default(self, key):
+            return self.process.get(key)
+
+        def filament_default(self, slot, key):
+            return self.filaments[slot].get(key)
+
+    def setUp(self):
+        from .fixtures import U1_SETTINGS
+        self.tmp = tempfile.TemporaryDirectory()
+        self.pr = Project(make_project(Path(self.tmp.name) / "u1.3mf", U1_SETTINGS), presets=self.Presets())
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_variant_lists(self):
+        self.assertEqual(self.pr.variants(), ["standard", "high_flow"])
+        self.assertEqual(self.pr.active(self.pr.print_settings["outer_wall_speed"]), "200")
+
+    def test_print_wide_changes_are_recorded_or_refused(self):
+        changed = Project(self._write(self.pr.build([Change("prime_volume", "15")])), presets=self.Presets())
+        self.assertEqual(changed.print_settings["prime_volume"], "15")
+        self.assertIn("prime_volume", changed.print_settings["different_settings_to_system"][0].split(";"))
+        # back to the preset's value: no longer listed, and the re-base gives that value anyway
+        back = Project(self._write(changed.build([Change("prime_volume", "45")])), presets=self.Presets())
+        self.assertNotIn("prime_volume", back.print_settings["different_settings_to_system"][0].split(";"))
+        # a printer setting can't be recorded here: the re-base would put the preset's value back
+        with self.assertRaises(ProjectError):
+            self.pr.build([Change("nozzle_diameter", ("0.6",))])
+
+    def _write(self, data: bytes) -> Path:
+        p = Path(self.tmp.name) / "variant.3mf"
+        p.write_bytes(data)
+        return p
+

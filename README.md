@@ -1,8 +1,13 @@
-# bambu-print-optimizer
+# Slicer Optimizer
 
-Make a Bambu Studio project faster, lighter, stronger, cheaper or better
-looking, and see how each print setting changes your part. Every number comes from slicing the
-project with Bambu Studio itself, so what you see is what the slicer would do.
+Make a Bambu Studio or Snapmaker Orca project faster, lighter, stronger, cheaper
+or better looking, and see how each print setting changes your part. Every
+number comes from slicing the project with the slicer itself, so what you see
+is what the slicer would do.
+
+Version 2.0 adds Snapmaker Orca (the Snapmaker U1's slicer) and multi-color
+painted models: where each filament's plastic goes (the part, the prime tower,
+supports), and what color depth and prime volume would save.
 
 You say what matters, for example "faster and lighter, but keep at least 90 %
 of the strength". The tool picks the settings worth trying on that plate,
@@ -14,7 +19,7 @@ and which don't.
 It runs on your own computer as a small web app. Your project file is never
 changed: variants are new files, byte for byte what was sliced.
 
-Not affiliated with Bambu Lab.
+Not affiliated with Bambu Lab or Snapmaker.
 
 ![The Optimize tab: what should improve on the left; on the right the recommended settings, each with what it did on its own, and the fastest and lightest alternatives](docs/images/optimize.png)
 

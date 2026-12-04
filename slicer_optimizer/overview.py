@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import re
 
-from . import bambu, presets, search, settings
+from . import presets, search, settings, slicing
 from .project3mf import Obj, Project, ProjectError
 
 TUNING_PAGES = {"Quality", "Strength", "Speed"}
@@ -44,7 +44,7 @@ def system_preset(kind: str, name: str | None) -> dict:
     """A system preset's value for every setting: its own and its parents', then Bambu's built-in
     defaults for the settings no preset file names. Empty if it isn't a system preset."""
     resolved = presets.resolve(kind, name)
-    return {**bambu.builtin_defaults(), **resolved} if resolved else {}
+    return {**slicing.builtin_defaults(), **resolved} if resolved else {}
 
 
 def _variant_text(project: Project, value) -> str | None:

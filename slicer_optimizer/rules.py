@@ -20,7 +20,7 @@ import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .bambu import SliceResult
+from .slicing import SliceResult
 from .project3mf import Project
 
 

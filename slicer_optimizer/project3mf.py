@@ -96,7 +96,8 @@ class Project:
             with zipfile.ZipFile(self._source()) as z:
                 names = set(z.namelist())
                 if PROJECT_SETTINGS not in names or MODEL_SETTINGS not in names:
-                    raise ProjectError(f"{self.path.name} is not a Bambu Studio project (no {PROJECT_SETTINGS} or {MODEL_SETTINGS})")
+                    raise ProjectError(f"{self.path.name} is not a Bambu Studio or Snapmaker Orca project "
+                                       f"(no {PROJECT_SETTINGS} or {MODEL_SETTINGS})")
                 self._print_raw = z.read(PROJECT_SETTINGS)
                 self._model_raw = z.read(MODEL_SETTINGS)
         except zipfile.BadZipFile as e:
@@ -104,6 +105,7 @@ class Project:
         self.print_settings: dict = json.loads(self._print_raw)
         self._model_xml = self._model_raw.decode("utf-8")
         self.objects, self.plates = _parse_model(self._model_xml)
+        self._slicer = None
 
     def _source(self):
         return io.BytesIO(self._data) if self._data is not None else self.path
@@ -116,14 +118,29 @@ class Project:
 
     @property
     def studio_version(self) -> str | None:
+        """The version of the slicer that saved the file."""
         return self.print_settings.get("version")
+
+    @property
+    def application(self) -> str | None:
+        """The program that saved the file, as its 3D model says ("Snapmaker_Orca-2.4.0")."""
+        from . import slicers
+        return slicers.application(self._data, None if self._data is not None else self.path)
+
+    @property
+    def slicer(self):
+        """The slicer this project is sliced with (slicers.BAMBU or slicers.SNAPMAKER)."""
+        if self._slicer is None:
+            from . import slicers
+            self._slicer = slicers.for_project(self.print_settings, self.application)
+        return self._slicer
 
     @property
     def presets(self):
         """System presets this project is based on (empty if they can't be found)."""
         if self._presets is None:
             from .presets import SystemPresets
-            self._presets = SystemPresets(self.print_settings)
+            self._presets = SystemPresets(self.print_settings, self.slicer)
         return self._presets
 
     def is_system_default(self, key: str, value) -> bool | None:
@@ -170,18 +187,29 @@ class Project:
                 return (obj.overrides[key], "object")
         return (self.print_settings.get(key), "print-wide")
 
-    def variant_index(self) -> int:
-        """Which entry of a per-extruder-variant list applies (P2S: Standard, High Flow, E3D High Flow)."""
+    def variants(self) -> list[str]:
+        """The extruder variants per-variant lists have one entry for (Bambu P2S: Standard, High Flow,
+        E3D High Flow; Snapmaker U1: standard, high_flow)."""
         ps = self.print_settings
-        variants = ps.get("print_extruder_variant") or []
-        want = f"{(ps.get('extruder_type') or ['Direct Drive'])[0]} {(ps.get('nozzle_volume_type') or ['Standard'])[0]}"
+        return list(ps.get("print_extruder_variant") or ps.get("printer_flow_support")
+                    or ps.get("process_flow_support") or [])
+
+    def variant_index(self) -> int:
+        """Which entry of a per-extruder-variant list applies."""
+        ps = self.print_settings
+        variants = self.variants()
+        if ps.get("print_extruder_variant"):
+            want = f"{(ps.get('extruder_type') or ['Direct Drive'])[0]} {(ps.get('nozzle_volume_type') or ['Standard'])[0]}"
+        else:
+            nv = ps.get("nozzle_volume_type") or ["standard"]
+            want = nv[0] if isinstance(nv, list) else nv
         return variants.index(want) if want in variants else 0
 
     def active(self, value):
         """The value that applies to this printer: one entry of a per-variant list, else the value itself."""
         if not isinstance(value, list):
             return value
-        n = len(self.print_settings.get("print_extruder_variant") or [])
+        n = len(self.variants())
         if n > 1 and len(value) == n:
             return value[self.variant_index()]
         return value[0] if len(set(map(str, value))) == 1 else value
@@ -193,7 +221,7 @@ class Project:
         if not isinstance(value, list) or not names:
             return value
         slot = int(obj.extruder or "1") - 1
-        nvar = len(self.print_settings.get("print_extruder_variant") or []) or 1
+        nvar = len(self.variants()) or 1
         if len(value) == len(names) * nvar:
             return value[slot * nvar + self.variant_index()]
         if len(value) == len(names):
@@ -205,7 +233,7 @@ class Project:
         slot = int(obj.extruder or "1") - 1
         names = self.print_settings.get("filament_settings_id") or []
         flows = self.print_settings.get("filament_max_volumetric_speed") or []
-        nvar = len(self.print_settings.get("print_extruder_variant") or []) or 1
+        nvar = len(self.variants()) or 1
         idx = slot * nvar + self.variant_index() if names and len(flows) == len(names) * nvar else slot
         return {
             "slot": slot + 1,
@@ -324,7 +352,7 @@ def _set_print_wide(cfg: dict, key: str, value, presets, notes: list[str]) -> No
     else:
         new = [value] * len(old) if isinstance(old, list) else value
     cfg[key] = new
-    # Keep Bambu Studio's own record of which process settings differ from the system preset.
+    # Keep the slicer's own record of which process settings differ from the system preset.
     diff = cfg.get("different_settings_to_system")
     if not isinstance(diff, list) or not diff or old == new:
         return
@@ -339,7 +367,8 @@ def _set_print_wide(cfg: dict, key: str, value, presets, notes: list[str]) -> No
         diff[i] = ";".join(sorted(keys))
 
     names = cfg.get("filament_settings_id") or []
-    if group == "process":
+    slicer = getattr(presets, "slicer", None)
+    if group == "process" and getattr(presets, "found", True):
         record(0, not _same_values(new, presets.process_default(key), key))
     elif group == "filament" and isinstance(new, list) and names and len(diff) == len(names) + 2:
         # one entry per filament slot (times extruder variants), each against its own system preset
@@ -348,8 +377,15 @@ def _set_print_wide(cfg: dict, key: str, value, presets, notes: list[str]) -> No
             system = presets.filament_default(slot, key)
             if system is not None:
                 record(slot + 1, not _same_values(new[slot * per:(slot + 1) * per], system, key))
+    elif slicer is not None and slicer.rebases and (
+            (group == "printer" and getattr(presets, "printer", None)) or
+            (group == "filament" and any(getattr(presets, "filaments", []) or []))):
+        # The slicer brings every unlisted setting of a system preset back to the preset's value:
+        # unrecorded, the change would be lost
+        raise ProjectError(f"{key} can't be changed print-wide here: {slicer.name} would replace it with its "
+                           f"{group} preset's value")
     else:
-        notes.append(f"{key} is a {group or 'non-system'} setting; Bambu Studio's list of changed "
+        notes.append(f"{key} is a {group or 'non-system'} setting; the slicer's list of changed "
                      "settings was left as is. Check that it shows as changed when you open the file.")
 
 

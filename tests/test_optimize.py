@@ -206,9 +206,9 @@ class OptimizeTheLid(unittest.TestCase):
         import threading
         from pathlib import Path
 
-        from slicer_optimizer import bambu
+        from slicer_optimizer import slicing
         v7 = Path(os.environ.get("SLICER_OPT_V7", "/nonexistent/gaveta_painel_v7.3mf"))
-        if not (os.environ.get("SLICER_OPT_SLOW") and bambu.cli_path().exists() and v7.exists()):
+        if not (os.environ.get("SLICER_OPT_SLOW") and slicing.cli_path().exists() and v7.exists()):
             raise unittest.SkipTest("needs SLICER_OPT_SLOW=1, Bambu Studio and the v7 project")
         cls.data = tempfile.TemporaryDirectory()
         cls.old = os.environ.get("SLICER_OPT_DATA")

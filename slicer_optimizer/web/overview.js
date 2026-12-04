@@ -27,6 +27,9 @@ const KEY_SETTINGS = [
 const SPECIAL = [["spiral_mode", "Spiral vase"], ["fuzzy_skin", "Fuzzy skin"], ["ironing_type", "Ironing"], ["enable_prime_tower", "Prime tower"]];
 
 function start(app) {
+  // Bambu Studio projects only for now: these tabs try the single-color settings, and how Snapmaker Orca
+  // stores their two-value (standard / high flow) lists per object isn't verified. Colors covers U1 projects.
+  if (app.state.project.slicer && app.state.project.slicer.id !== "bambu") return;
   const section = app.registerTab("overview", "Overview", () => render(app), { first: true });
   section.innerHTML = `<div class="ov" id="ov"></div>`;
   setInterval(() => { if (app.state.tab === "overview" && pending()) load(app); }, 2000);

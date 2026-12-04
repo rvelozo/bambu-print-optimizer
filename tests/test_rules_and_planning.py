@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from slicer_optimizer.bambu import SliceResult
+from slicer_optimizer.slicing import SliceResult
 from slicer_optimizer.project3mf import Change, Project, ProjectError
 from slicer_optimizer.rules import Rules, check_settings, check_slice, load_rules
 from slicer_optimizer.trial import plan_changes

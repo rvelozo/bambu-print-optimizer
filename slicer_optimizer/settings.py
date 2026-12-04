@@ -82,6 +82,8 @@ def value_text(key: str, value: str | None) -> str:
     """A value as the app shows it: the choice's name, On/Off, or the number with its unit."""
     if value is None:
         return "removed"
+    if key == "@base_filament":
+        return f"filament {value}"
     d = definition(key) or {}
     v = str(value)
     if d.get("choices"):

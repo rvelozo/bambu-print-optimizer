@@ -28,6 +28,9 @@ DESCRIPTIVE_KEYS = {
     "name", "extruder", "matrix", "source_file", "source_object_id", "source_volume_id",
     "source_offset_x", "source_offset_y", "source_offset_z", "source_in_inches", "source_in_meters",
 }
+# A pseudo-setting for the object's own filament (its "extruder" metadata), which fills the core of a
+# painted object behind a limited color depth. Only Project.build applies it; the runs API refuses it.
+BASE_FILAMENT = "@base_filament"
 # Plate metadata that is bookkeeping, not a print setting.
 PLATE_BOOKKEEPING = {
     "plater_id", "plater_name", "locked", "thumbnail_file", "thumbnail_no_light_file",
@@ -272,6 +275,9 @@ class Project:
                     raise ProjectError(f"part overrides can only be removed ({ch.key} on part {ch.part_id})")
                 self.object(ch.object_id)
                 xml = _remove_part_setting(xml, ch.object_id, ch.part_id, ch.key)
+            elif ch.key == BASE_FILAMENT:
+                self._check_base_filament(ch)
+                xml = _set_object_extruder(xml, ch.object_id, str(ch.value))
             else:
                 self.object(ch.object_id)  # raises for an unknown id
                 xml = _set_object_setting(xml, ch.object_id, ch.key, ch.value)
@@ -288,6 +294,14 @@ class Project:
                     data = zin.read(info.filename)
                 zout.writestr(info, data)
         return buf.getvalue()
+
+    def _check_base_filament(self, ch: Change) -> None:
+        obj = self.object(ch.object_id)  # raises for an unknown id
+        slots = len(self.print_settings.get("filament_settings_id") or [])
+        if ch.value is None or not str(ch.value).isdigit() or not 1 <= int(ch.value) <= slots:
+            raise ProjectError(f"the object's filament must be one of filaments 1 to {slots}, not {ch.value!r}")
+        if any(re.search(r'<metadata key="extruder"', p_xml) for p_xml in _part_blocks(self._model_xml, obj.id)):
+            raise ProjectError(f"{obj.name}'s parts have filaments of their own; change those in the slicer")
 
     def save(self, dest: str | os.PathLike, changes: list[Change], overwrite: bool = False) -> Path:
         dest = Path(dest)
@@ -414,6 +428,25 @@ def _same_values(a, b, key: str) -> bool:
 
 _OBJECT_RE = r'(<object id="{id}">)(.*?)(</object>)'
 _META_ELEM = re.compile(r'([ \t]*)<metadata key="([^"]+)" value="[^"]*"\s*/>')
+
+
+def _part_blocks(xml: str, object_id: str) -> list[str]:
+    """The XML of each part (volume) of an object, its metadata included."""
+    m = re.search(_OBJECT_RE.format(id=re.escape(object_id)), xml, flags=re.S)
+    return re.findall(r"<part\b.*?</part>", m.group(2), flags=re.S) if m else []
+
+
+def _set_object_extruder(xml: str, object_id: str, slot: str) -> str:
+    """Change an object's own filament: only its existing extruder metadata, nothing else."""
+    m = re.search(_OBJECT_RE.format(id=re.escape(object_id)), xml, flags=re.S)
+    if not m:
+        raise ProjectError(f"object {object_id} not found in {MODEL_SETTINGS}")
+    body = m.group(2)
+    head, sep, tail = body.partition("<part")
+    new_head, n = re.subn(r'(<metadata key="extruder" value=")[^"]*(")', lambda e: e.group(1) + slot + e.group(2), head, count=1)
+    if n != 1:
+        raise ProjectError(f"object {object_id} names no filament of its own")
+    return xml[:m.start(2)] + new_head + sep + tail + xml[m.end(2):]
 
 
 def _set_object_setting(xml: str, object_id: str, key: str, value: str | None) -> str:

@@ -372,7 +372,8 @@ class App:
             self.runs.update(run_id, status="analysing")
         t0 = time.monotonic()
         analysis = layers.load_or_build(res.folder, run["plate"])
-        analysis_s = time.monotonic() - t0
+        # what reading the G-code takes (not loading a reading kept from before): time estimates use it
+        analysis_s = analysis.get("build_s", time.monotonic() - t0)
         feature_s, feature_from = res.feature_s, "slicer"
         if not feature_s:
             # Snapmaker Orca reports no time per feature: this app's time model (it matches the
@@ -611,14 +612,14 @@ def choose_project(start_dir: Path) -> str | None:
     ], [str(start_dir)])
 
 
-def choose_save_path(start_dir: Path, name: str) -> str | None:
+def choose_save_path(start_dir: Path, name: str, prompt: str = "Save this variant as") -> str | None:
     return _osascript([
         "on run argv",
         "activate",
-        'return POSIX path of (choose file name with prompt "Save this variant as" '
+        'return POSIX path of (choose file name with prompt (item 3 of argv) '
         "default name (item 2 of argv) default location (POSIX file (item 1 of argv) as alias))",
         "end run",
-    ], [str(start_dir), name])
+    ], [str(start_dir), name, prompt])
 
 
 # ---- open projects -------------------------------------------------------------------
@@ -644,17 +645,20 @@ class Hub:
         self.quit = None  # set by make_server()
         self.stopping = False
         self.worker = Worker(self)
+        from .calibration import Calibrations
+        self.calibrations = Calibrations(DATA / "calibration.json")  # test prints, for every project
         if start_worker:
             self.worker.start()
             threading.Thread(target=self._tick, daemon=True).start()
 
     def _tick(self) -> None:
-        """Advance optimizations (measure, then combine) without anyone watching the page."""
+        """Advance optimizations and color plans (measure, then combine) without anyone watching the page."""
         while not self.stopping:
             for app in list(self.apps.values()):
                 try:
                     app.sync_version()
                     app.optimizations.tick()
+                    app.colorplans.tick()
                 except Exception:  # a broken optimization must not stop the others
                     traceback.print_exc()
             time.sleep(2)

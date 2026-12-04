@@ -21,6 +21,7 @@ tools print on each layer ("visits"), and the tool changes.
 from __future__ import annotations
 
 import json
+import time
 import math
 from array import array
 from pathlib import Path
@@ -381,7 +382,10 @@ def load_or_build(folder: Path, plate: int) -> dict:
         return json.loads(ajson.read_text())
     if not gz.exists():
         raise FileNotFoundError(f"no G-code for plate {plate} in {folder}")
+    t0 = time.monotonic()
     analysis, blob = build(gcode.analyze(gz))
+    # what reading this G-code took, kept so estimates stay right when it's read from here next time
+    analysis["build_s"] = round(time.monotonic() - t0, 2)
     tmp = abin.with_suffix(".tmp")
     tmp.write_bytes(blob)
     tmp.replace(abin)

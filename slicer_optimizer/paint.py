@@ -35,7 +35,7 @@ import zipfile
 from array import array
 from pathlib import Path
 
-VERSION = 1
+VERSION = 2
 SIDE_LIMIT = math.sin(math.radians(45))   # |normal z| below this: a side face
 _VERTEX = re.compile(rb'<vertex x="([^"]+)" y="([^"]+)" z="([^"]+)"')
 _TRIANGLE = re.compile(rb'<triangle v1="(\d+)" v2="(\d+)" v3="(\d+)"([^>]*)/>')
@@ -115,6 +115,21 @@ def whole_state(code: bytes) -> int | None:
     if len(code) == 2 and code[1:] in (b"C", b"c") and code[:1] not in (b"F", b"f"):
         return int(code[:1], 16) + 3
     return None
+
+
+def whole_code(state: int) -> str:
+    """The paint string of a triangle painted as one piece with this state (1 -> "4", 4 -> "1C")."""
+    if state < 0:
+        raise PaintError(f"no paint state {state}")
+    if state < 3:
+        nibbles = [state << 2]
+    else:
+        n, nibbles = state - 3, [0b1100]
+        while n >= 15:
+            nibbles.append(15)
+            n -= 15
+        nibbles.append(n)
+    return "".join("0123456789ABCDEF"[d] for d in reversed(nibbles))
 
 
 # ---- the model's structure -----------------------------------------------------------------
@@ -216,7 +231,7 @@ def examine(source: str | Path | bytes, plate: int = 1, layer_height: float = 0.
     volumes = _meshes_on_plate(z, plate)
     area: dict[int, list[float]] = {}            # filament -> [side, top, bottom] mm²
     whole: dict[int, int] = {}                   # filament -> triangles painted with it as one piece
-    unreadable = 0.0
+    unreadable = unpainted = 0.0
     tri_count = painted = split_tris = 0
     # every painted piece's filament and height range, kept compact (millions of triangles)
     p_fil, p_lo, p_hi = array("B"), array("f"), array("f")
@@ -255,6 +270,8 @@ def examine(source: str | Path | bytes, plate: int = 1, layer_height: float = 0.
                         slot = area[fil] = [0.0, 0.0, 0.0]
                     slot[cls] += norm / 2
                     whole[fil] = whole.get(fil, 0) + 1
+                    if st == 0:
+                        unpainted += norm / 2
                     p_fil.append(fil); p_lo.append(min(a[2], b[2], c[2])); p_hi.append(max(a[2], b[2], c[2]))
                     continue
                 split_tris += 1
@@ -265,7 +282,10 @@ def examine(source: str | Path | bytes, plate: int = 1, layer_height: float = 0.
                     continue
                 for st, t in parts:
                     fil = st if st > 0 else base
-                    area.setdefault(fil, [0.0, 0.0, 0.0])[cls] += _area(t)
+                    piece = _area(t)
+                    area.setdefault(fil, [0.0, 0.0, 0.0])[cls] += piece
+                    if st == 0:
+                        unpainted += piece
                     p_fil.append(fil); p_lo.append(min(t[0][2], t[1][2], t[2][2])); p_hi.append(max(t[0][2], t[1][2], t[2][2]))
     z.close()
     if not tri_count:
@@ -297,7 +317,7 @@ def examine(source: str | Path | bytes, plate: int = 1, layer_height: float = 0.
     by_side = sorted(rows, key=lambda r: -r["side_mm2"])
     return {
         "version": VERSION, "plate": plate, "triangles": tri_count, "painted_triangles": painted,
-        "split_triangles": split_tris, "unreadable_mm2": round(unreadable, 1),
+        "split_triangles": split_tris, "unreadable_mm2": round(unreadable, 1), "unpainted_mm2": round(unpainted, 1),
         "area_mm2": round(total, 1), "height_mm": round(height, 3), "layers": n_layers,
         "layer_height": layer_height, "first_layer": first,
         "base_filaments": sorted({v["extruder"] for v in volumes}),

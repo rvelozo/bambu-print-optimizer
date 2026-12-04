@@ -15,7 +15,7 @@ import urllib.request
 from pathlib import Path
 from unittest import mock
 
-from slicer_optimizer import bambu, paths
+from slicer_optimizer import slicing, paths
 from . import check_time_model
 
 V7 = Path(os.environ.get("SLICER_OPT_V7", "/nonexistent/gaveta_painel_v7.3mf"))
@@ -169,7 +169,7 @@ class Http(unittest.TestCase):
         self.assertIn('raise RuntimeError("boom")', log.getvalue())
 
 
-@unittest.skipUnless(bambu.cli_path().exists() and V7.exists(), "needs Bambu Studio and the v7 project")
+@unittest.skipUnless(slicing.cli_path().exists() and V7.exists(), "needs Bambu Studio and the v7 project")
 class ServerApi(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -204,7 +204,7 @@ class ServerApi(unittest.TestCase):
     def tearDownClass(cls):
         cls.hub.stopping = True
         cls.httpd.shutdown()
-        bambu.stop_all()  # a slice still running would outlive the tests
+        slicing.stop_all()  # a slice still running would outlive the tests
         cls.data.cleanup()
 
     @staticmethod
@@ -245,14 +245,14 @@ class ServerApi(unittest.TestCase):
         self.assertEqual(lid["status"], "done")
         self.assertEqual(lid["bambu_studio"], paths.studio_version())
         # the same numbers as a slice of the same bytes outside the app (a cache hit)
-        self.assertEqual(lid["metrics"]["total_s"], bambu.slice_file(V7, 1).total_s)
+        self.assertEqual(lid["metrics"]["total_s"], slicing.slice_file(V7, 1).total_s)
         check_time_model(self, lid["folder"], 1)
         self.assertEqual(lid["metrics"]["noise_s"], 0)
         analysis = self.get(f"{self.api}/runs/{lid['id']}/analysis")
         self.assertAlmostEqual(analysis["bambu_total_s"], lid["metrics"]["total_s"], delta=0.00005 * lid["metrics"]["total_s"])
         blob = self.get(f"{self.api}/runs/{lid['id']}/layer/7")
         n_ext, n_tr = struct.unpack("<II", blob[:8])
-        self.assertEqual(len(blob), 8 + 4 * (10 * n_ext + 5 * n_tr))
+        self.assertEqual(len(blob), 8 + 4 * (len(analysis["ext_fields"]) * n_ext + 5 * n_tr))
         self.assertEqual(n_ext, analysis["layers"][7]["ext_count"])
 
     def test_trial_through_the_api(self):

@@ -42,7 +42,7 @@ export function enableDrop(onError) {
   overlay.className = "drop-overlay";
   overlay.hidden = true;
   overlay.innerHTML = `<div class="drop-card"><strong>Drop the .3mf to open a copy of it</strong>
-    <span>Later edits in Bambu Studio won't show in a copy. To keep working on the file itself, use Choose a .3mf file.</span></div>`;
+    <span>Later edits in the slicer won't show in a copy. To keep working on the file itself, use Choose a .3mf file.</span></div>`;
   document.body.appendChild(overlay);
   let depth = 0;
   const hasFiles = (e) => [...(e.dataTransfer?.types || [])].includes("Files");

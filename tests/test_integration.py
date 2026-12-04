@@ -17,7 +17,7 @@ import unittest
 import zipfile
 from pathlib import Path
 
-from slicer_optimizer import bambu, layers, metrics, paths
+from slicer_optimizer import slicing, layers, metrics, paths
 from slicer_optimizer.project3mf import MODEL_SETTINGS, Project
 from slicer_optimizer.rules import Rules, check_settings
 from slicer_optimizer.trial import plan_changes, run_trial, save_variant
@@ -27,7 +27,7 @@ from . import check_time_model
 V6_DIR = Path(os.environ.get("SLICER_OPT_V6_DIR", "/nonexistent"))
 V6 = V6_DIR / "painel silica.3mf"
 V7 = Path(os.environ.get("SLICER_OPT_V7", "/nonexistent/gaveta_painel_v7.3mf"))
-HAVE_CLI = bambu.cli_path().exists()
+HAVE_CLI = slicing.cli_path().exists()
 SLOW = os.environ.get("SLICER_OPT_SLOW") == "1"
 NO_SUPPORTS = Rules({"enable_support": "0"})
 
@@ -39,7 +39,7 @@ def errors(project):
 @unittest.skipUnless(HAVE_CLI and V6.exists(), "needs Bambu Studio and the v6 project")
 class V6Acceptance(unittest.TestCase):
     def test_lid_baseline(self):
-        r = bambu.slice_file(V6, 2)
+        r = slicing.slice_file(V6, 2)
         self.assertEqual(r.version, paths.studio_version())
         check_time_model(self, r.folder, 2)
         self.assertEqual(r.support_s, 0)
@@ -82,7 +82,7 @@ class V6Acceptance(unittest.TestCase):
                         self.assertEqual((i.CRC, i.compress_type, i.date_time), (j.CRC, j.compress_type, j.date_time))
             lid = next(o for o in Project(dest).objects if o.name == "gaveta_tampa_v6.stl")
             self.assertEqual(lid.overrides["sparse_infill_density"], "10%")
-            again = bambu.slice_file(dest, 2, use_cache=False)  # a real slice of the saved file
+            again = slicing.slice_file(dest, 2, use_cache=False)  # a real slice of the saved file
             self.assertFalse(again.cached)
             self.assertTrue(again.same_as(t.variant))
 
@@ -93,7 +93,7 @@ class V7Acceptance(unittest.TestCase):
         self.assertEqual(errors(Project(V7)), [])
 
     def test_lid_repeat_slices_are_identical(self):
-        lid = bambu.slice_file(V7, 1, repeats=2)
+        lid = slicing.slice_file(V7, 1, repeats=2)
         self.assertGreaterEqual(lid.samples, 2)
         self.assertEqual(lid.noise_s, 0)
         self.assertEqual(lid.tolerance_s, 0.5)
@@ -108,9 +108,9 @@ class V7Acceptance(unittest.TestCase):
         self.assertAlmostEqual(t.unblocked.grams - t.base.grams, -25.30, delta=0.01)
 
     def test_lid_and_rails_baseline(self):
-        lid = bambu.slice_file(V7, 1)
+        lid = slicing.slice_file(V7, 1)
         check_time_model(self, lid.folder, 1)
-        rails = bambu.slice_file(V7, 2)
+        rails = slicing.slice_file(V7, 2)
         check_time_model(self, rails.folder, 2)
         self.assertEqual(lid.support_s + rails.support_s, 0)
 
@@ -121,7 +121,7 @@ class V7Acceptance(unittest.TestCase):
         got = []
         for density in ("5%", "15%", "25%"):
             data = pr.build([p.change for p in plan_changes(pr, 2, [("sparse_infill_density", density)])])
-            got.append(metrics.stiffness_proxy(layers.load_or_build(bambu.slice_bytes(data, 2).folder, 2)))
+            got.append(metrics.stiffness_proxy(layers.load_or_build(slicing.slice_bytes(data, 2).folder, 2)))
         self.assertLess(got[0], got[1])
         self.assertLess(got[1], got[2])
 
@@ -130,8 +130,8 @@ class V7Acceptance(unittest.TestCase):
         # length vote: the lid's top layer read 0.0075 mm and its stiffness 73.3 % instead of 94.6 %.
         pr = Project(V7)
         data = pr.build([p.change for p in plan_changes(pr, 1, [("ironing_type", "top")])])
-        ironed = layers.load_or_build(bambu.slice_bytes(data, 1).folder, 1)
-        plain = layers.load_or_build(bambu.slice_bytes(pr.source_bytes(), 1).folder, 1)
+        ironed = layers.load_or_build(slicing.slice_bytes(data, 1).folder, 1)
+        plain = layers.load_or_build(slicing.slice_bytes(pr.source_bytes(), 1).folder, 1)
         self.assertGreater(ironed["feature_totals"]["Ironing"]["length_mm"], 0)
         self.assertEqual({l["h"] for l in ironed["layers"] if l["ext_count"]}, {0.2})
         self.assertAlmostEqual(metrics.stiffness_proxy(ironed), metrics.stiffness_proxy(plain), delta=0.001)
@@ -141,7 +141,7 @@ class V7Acceptance(unittest.TestCase):
         # The panel's time estimate is not repeatable: 14230.56-14244.35 s over four slices of
         # the same bytes with 02.08.04.57 (grams identical), so the time is checked against the
         # slice's own report.
-        panel = bambu.slice_file(V7, 3)
+        panel = slicing.slice_file(V7, 3)
         check_time_model(self, panel.folder, 3)
         self.assertAlmostEqual(panel.grams, 116.92, delta=0.01)  # the same with 02.08.04.57 and 02.08.02.61
         self.assertEqual(panel.support_s, 0)

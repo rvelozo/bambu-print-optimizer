@@ -13,8 +13,8 @@ import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import bambu
-from .bambu import SliceResult
+from . import slicing
+from .slicing import SliceResult
 from .project3mf import Change, Project, ProjectError, write_bytes_atomic
 
 
@@ -113,7 +113,7 @@ def plan_changes(project: Project, plate: int, sets: list[tuple[str, str | None]
 
 def run_trial(project: Project, plate: int, planned: list[PlannedChange], use_cache: bool = True) -> Trial:
     # Two real slices of the baseline tell us how much this plate's numbers move by themselves.
-    base = bambu.slice_bytes(project.source_bytes(), plate, use_cache=use_cache, repeats=2)
+    base = slicing.slice_bytes(project.source_bytes(), plate, use_cache=use_cache, repeats=2)
     trial = Trial(plate, planned, base)
     changes = trial.changes
     if not changes:
@@ -121,7 +121,7 @@ def run_trial(project: Project, plate: int, planned: list[PlannedChange], use_ca
         return trial
     trial.variant_bytes = project.build(changes)
     trial.notes = list(project.notes)
-    trial.variant = bambu.slice_bytes(trial.variant_bytes, plate, use_cache=use_cache)
+    trial.variant = slicing.slice_bytes(trial.variant_bytes, plate, use_cache=use_cache)
     if not trial.variant.same_as(base):
         return trial
 
@@ -138,7 +138,7 @@ def run_trial(project: Project, plate: int, planned: list[PlannedChange], use_ca
                 reasons.append(f"{partner} = {current} ({why})")
     if lifts:
         lifted = changes + list(dict.fromkeys(lifts))
-        check = bambu.slice_bytes(project.build(lifted), plate, use_cache=use_cache)
+        check = slicing.slice_bytes(project.build(lifted), plate, use_cache=use_cache)
         if not check.same_as(base):
             trial.unblocked, trial.unblocked_by = check, list(dict.fromkeys(lifts))
             trial.diagnosis = ("blocked by " + "; ".join(dict.fromkeys(reasons)) + ". Changing "
@@ -149,7 +149,7 @@ def run_trial(project: Project, plate: int, planned: list[PlannedChange], use_ca
     per_object = [c for c in changes if c.object_id is not None and c.value is not None]
     if per_object:
         pw = list(dict.fromkeys(Change(c.key, c.value, None) for c in per_object))
-        trial.print_wide_check = bambu.slice_bytes(project.build(pw), plate, use_cache=use_cache)
+        trial.print_wide_check = slicing.slice_bytes(project.build(pw), plate, use_cache=use_cache)
         if not trial.print_wide_check.same_as(base):
             trial.diagnosis = ("ignored per object: Bambu Studio did not apply this per-object value, "
                                "but the same value print-wide does change this plate (shown below). "
@@ -177,7 +177,8 @@ def save_variant(project: Project, trial: Trial, dest: Path, overwrite: bool = F
         "source_sha256": trial.base.sha256,
         "sha256": trial.variant.sha256,
         "plate": trial.plate,
-        "bambu_studio": bambu.studio_version(),
+        "bambu_studio": slicing.studio_version(project.slicer),
+        "slicer": project.slicer.name,
         "changes": [{"key": p.change.key, "value": p.change.value, "target": p.target, "before": p.before}
                     for p in trial.planned if not p.noop],
         "before": {"total_s": round(trial.base.total_s), "grams": round(trial.base.grams, 2)},

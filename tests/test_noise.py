@@ -1,6 +1,6 @@
 import unittest
 
-from slicer_optimizer.bambu import SliceResult
+from slicer_optimizer.slicing import SliceResult
 
 
 def res(total, grams=100.0, noise=None, samples=1, **features):

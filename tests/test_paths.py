@@ -25,9 +25,9 @@ class PathsTest(unittest.TestCase):
         return mock.patch.multiple(paths, MAC=mac, WINDOWS=windows)
 
     def test_the_tests_slice_into_their_own_cache(self):
-        # tests/__init__.py sets it before bambu is imported; the app's own cache is never touched
-        from slicer_optimizer import bambu
-        self.assertNotEqual(bambu.CACHE, paths.cache_dir())  # setUp removed SLICER_OPT_CACHE: the app's default
+        # tests/__init__.py sets it before slicing is imported; the app's own cache is never touched
+        from slicer_optimizer import slicing
+        self.assertNotEqual(slicing.CACHE, paths.cache_dir())  # setUp removed SLICER_OPT_CACHE: the app's default
 
     def test_defaults_per_system(self):
         home = Path.home()

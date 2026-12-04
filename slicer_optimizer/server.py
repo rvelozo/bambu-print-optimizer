@@ -11,7 +11,7 @@ from). Each project has its own page at /p/<id>/ and its API under /api/p/<id>/.
 One worker thread slices for every open project, one slice at a time, so the
 pages stay responsive and slices never compete for the CPU. Runs are stored per
 project file in the app data folder, so they survive restarts; the numbers
-themselves come from the slice cache (bambu.py). A project is read once into
+themselves come from the slice cache (slicing.py). A project is read once into
 memory; when the file changes on disk the page offers to reload it, and runs of
 the earlier version are kept but hidden.
 """
@@ -37,12 +37,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
-from . import __version__, bambu, layers, metrics, paths, quality, settings
+from . import __version__, layers, metrics, paths, quality, settings, slicers, slicing
 from .prints import ISSUES, OUTCOMES, PrintLog
 from .project3mf import Change, Project, ProjectError
 from .trial import PlannedChange, Trial, save_variant
 
-METRICS_VERSION = 12  # bump to recompute stored run metrics (from each run's own cached slice) on startup
+METRICS_VERSION = 13  # bump to recompute stored run metrics (from each run's own cached slice) on startup
 DATA = paths.data_dir()
 PACKAGE = Path(__file__).parent
 WEB = PACKAGE / "web"
@@ -91,8 +91,9 @@ def stale_code() -> bool:
 
 
 def studio_of(run: dict) -> str | None:
-    """The Bambu Studio version that measured a run: recorded on the run, or its cache folder's suffix."""
-    return run.get("bambu_studio") or bambu.version_of_folder(run.get("folder"))
+    """The slicer tag that measured a run (Bambu Studio: its version): recorded on the run, or its
+    cache folder's suffix."""
+    return run.get("bambu_studio") or slicing.version_of_folder(run.get("folder"))
 
 
 class Runs:
@@ -105,7 +106,7 @@ class Runs:
         self.lock = threading.RLock()
         self.runs: dict[str, dict] = {}
         self.source_sha: str | None = None  # the version that's loaded (App.load sets it)
-        self.studio: str | None = None      # the installed Bambu Studio (App.load and App.sync_version set it)
+        self.studio: str | None = None      # the installed slicer's tag (App.load and App.sync_version set it)
         if self.file.exists():
             for r in json.loads(self.file.read_text()).get("runs", []):
                 if r.get("status") not in ("done", "error", "cancelled"):
@@ -121,13 +122,13 @@ class Runs:
             tmp.replace(self.file)
 
     def measured_now(self, run: dict) -> bool:
-        """Whether a run's numbers compare with new slices: it isn't done yet, or the installed Bambu
-        Studio sliced it. Another version slices the same bytes to other times (02.08.04.57 vs
+        """Whether a run's numbers compare with new slices: it isn't done yet, or the installed slicer
+        sliced it. Another version slices the same bytes to other times (Bambu Studio 02.08.04.57 vs
         02.08.02.61: −16 s on the v7 rails), so mixing them would credit a setting with the difference."""
         return run.get("status") != "done" or self.studio is None or studio_of(run) in (None, self.studio)
 
     def current(self) -> list[dict]:
-        """Runs of the loaded version of the file, measured with the installed Bambu Studio, oldest first."""
+        """Runs of the loaded version of the file, measured with the installed slicer, oldest first."""
         with self.lock:
             return sorted((r for r in self.runs.values() if r["source_sha"] == self.source_sha and self.measured_now(r)),
                           key=lambda r: r["created"])
@@ -137,7 +138,7 @@ class Runs:
             return sum(1 for r in self.runs.values() if r["source_sha"] != self.source_sha)
 
     def other_version(self) -> list[dict]:
-        """Done runs of the loaded file measured with another Bambu Studio: hidden until re-measured."""
+        """Done runs of the loaded file measured with another slicer version: hidden until re-measured."""
         with self.lock:
             return sorted((r for r in self.runs.values() if r["source_sha"] == self.source_sha and not self.measured_now(r)),
                           key=lambda r: r["created"])
@@ -236,10 +237,11 @@ class App:
         self.project: Project | None = None
         self.stat: tuple[int, int] | None = None
         self._disk: tuple[tuple[int, int], str] | None = None  # (stat, sha) of the file as last checked
-        from . import designer, optimize, overview
+        from . import designer, multicolor, optimize, overview
         designer.register(self)
         optimize.register(self)
         overview.register(self)
+        multicolor.register(self)
         # Hub._create calls load() once the hub knows this project, so the worker can find
         # the runs load() queues.
 
@@ -259,7 +261,7 @@ class App:
             self.sections.clear()
             with self.runs.lock:
                 self.runs.source_sha = sha
-                self.runs.studio = paths.studio_version()
+                self.runs.studio = project.slicer.tag()
                 for r in self.runs.runs.values():
                     if r["source_sha"] != sha and r["status"] == "queued":
                         r["status"] = "cancelled"
@@ -286,8 +288,8 @@ class App:
                 self.enqueue(r["id"], 2)
 
     def sync_version(self) -> None:
-        """Notice Bambu Studio updated (or downgraded) while the app runs: slice the current settings again."""
-        v = paths.studio_version()
+        """Notice the slicer updated (or downgraded) while the app runs: slice the current settings again."""
+        v = self.project.slicer.tag()
         with self.runs.lock:
             if v == self.runs.studio:
                 return
@@ -329,17 +331,16 @@ class App:
         return "same" if self._disk[1] == self.runs.source_sha else "changed"
 
     def _folder_ok(self, run: dict) -> bool:
-        folder = run.get("folder")
-        return bool(folder) and (Path(folder) / "result.json").exists()
+        return slicing.folder_complete(run.get("folder"))
 
-    def _own_slice(self, run: dict) -> bambu.SliceResult | None:
+    def _own_slice(self, run: dict) -> slicing.SliceResult | None:
         """The run's own slice, when only its metrics need recomputing: in its cache folder and from the
-        installed Bambu Studio (or none is installed to slice with). Read, never sliced again."""
+        installed slicer (or none is installed to slice with). Read, never sliced again."""
         folder = run.get("folder")
-        installed = paths.studio_version()
-        if not folder or (installed is not None and bambu.version_of_folder(folder) != installed):
+        installed = self.project.slicer.tag()
+        if not folder or (installed is not None and slicing.version_of_folder(folder) != installed):
             return None
-        return bambu.load_result(folder, run["plate"])
+        return slicing.load_result(folder, run["plate"])
 
     def enqueue(self, run_id: str, priority: int = 0) -> None:
         self.runs.update(run_id, status="queued")
@@ -364,19 +365,34 @@ class App:
         else:
             data = project.build(self.changes_of(run)) if run["changes"] else project.source_bytes()
             self.runs.update(run_id, status="slicing", started=time.time(), error=None, trace=None)
-            res = bambu.slice_bytes(data, run["plate"], repeats=2 if run["kind"] == "baseline" else 1)
+            res = slicing.slice_bytes(data, run["plate"], repeats=2 if run["kind"] == "baseline" else 1,
+                                      slicer=project.slicer)
             if run_id not in self.runs.runs:
                 return  # removed while slicing: the slice stays in the cache, nothing to analyse
             self.runs.update(run_id, status="analysing")
         t0 = time.monotonic()
         analysis = layers.load_or_build(res.folder, run["plate"])
-        analysis_s = time.monotonic() - t0
+        # what reading the G-code takes (not loading a reading kept from before): time estimates use it
+        analysis_s = analysis.get("build_s", time.monotonic() - t0)
+        feature_s, feature_from = res.feature_s, "slicer"
+        if not feature_s:
+            # Snapmaker Orca reports no time per feature: this app's time model (it matches the
+            # slicer's total to the second on the U1) splits it
+            feature_s, feature_from = analysis.get("time_by_feature") or {}, "model"
+        support_s = sum(v for k, v in feature_s.items() if k.startswith("Support"))
         self.runs.update(run_id, status="done", folder=str(res.folder), sha=res.sha256, bambu_studio=res.version, metrics={
             "v": METRICS_VERSION,
             "total_s": res.total_s, "model_s": res.model_s, "grams": res.grams,
-            "support_s": round(res.support_s, 2), "noise_s": res.noise_s, "samples": res.samples,
+            "support_s": round(support_s, 2), "noise_s": res.noise_s, "samples": res.samples,
             "tolerance_s": round(res.tolerance_s, 2), "wall_s": res.wall_s, "analysis_s": round(analysis_s, 2),
-            "feature_s": {k: round(v, 2) for k, v in res.feature_s.items()},
+            "feature_s": {k: round(v, 2) for k, v in feature_s.items()}, "feature_s_from": feature_from,
+            "tool_changes": res.tool_changes if res.tool_changes is not None else (analysis.get("filaments") or {}).get("tool_changes"),
+            "layers": res.layers,
+            "filament_g": {str(k): round(v, 3) for k, v in res.filament_g.items()},
+            # where the plastic goes (counted from the toolpaths), for multi-filament plates
+            "tower_g": (analysis.get("filaments") or {}).get("tower_g"),
+            "support_g": (analysis.get("filaments") or {}).get("support_g"),
+            "part_g": (analysis.get("filaments") or {}).get("part_g"),
             "near_cap_s": analysis["flow"]["near_cap_s"] if analysis["flow"]["cap"] else None,
             "flow_cap": analysis["flow"]["cap"],
             "cost": None if (c := metrics.filament_cost(res, analysis["filament"])) is None else round(c, 3),
@@ -399,11 +415,18 @@ class App:
             plates.append({"index": p.index, "name": p.name, "objects": objs, "settings": p.settings,
                            "thumbnail": _thumbnail_name(pr.source_bytes(), p.index) is not None})
         uploaded = bool(meta.get("uploaded"))
+        colours = pr.print_settings.get("filament_colour") or []
+        filaments = [{"slot": i + 1, "name": n, "colour": colours[i] if i < len(colours) else None}
+                     for i, n in enumerate(pr.print_settings.get("filament_settings_id") or [])]
         return {"id": self.id, "name": meta.get("name") or pr.path.name, "path": str(pr.path),
                 "uploaded": uploaded, "save_dir": str(Path.home() / "Downloads") if uploaded else str(pr.path.parent),
-                "studio_version": pr.studio_version, "bambu_studio": bambu.studio_version(), "dialogs": paths.MAC,
+                "studio_version": pr.studio_version, "bambu_studio": pr.slicer.tag(), "dialogs": paths.MAC,
+                "slicer": {"id": pr.slicer.id, "name": pr.slicer.name, "version": pr.slicer.version(),
+                           "installed": pr.slicer.installed(), "hint": pr.slicer.setup_hint()},
+                "application": pr.application,
                 "printer": pr.print_settings.get("printer_settings_id"),
                 "process": pr.print_settings.get("print_settings_id"), "plates": plates,
+                "filaments": filaments,
                 "modified": pr.modified_vs_system(), "disk": self.disk_state()}
 
     def runs_view(self) -> dict:
@@ -416,7 +439,7 @@ class App:
                 "disk": self.disk_state(), "stale": stale_code()}
 
     def other_version_note(self) -> dict | None:
-        """The runs hidden because another Bambu Studio measured them, and what re-measuring would take.
+        """The runs hidden because another slicer version measured them, and what re-measuring would take.
         The time is an estimate: what slicing and reading them took then (with that version)."""
         runs = self.runs.other_version()
         if not runs:
@@ -426,8 +449,8 @@ class App:
             m = r.get("metrics") or {}
             wall = m.get("wall_s") or 0.0
             est += wall + (m["analysis_s"] if m.get("analysis_s") is not None else wall)
-        return {"n": len(runs), "versions": sorted({studio_of(r) or "unknown" for r in runs}),
-                "installed": self.runs.studio, "estimate_s": round(est)}
+        return {"n": len(runs), "versions": sorted({slicers.label_of(studio_of(r)) for r in runs}),
+                "installed": slicers.label_of(self.runs.studio), "estimate_s": round(est)}
 
     def keys(self, q: str, plate: int | None) -> list[dict]:
         pr = self.project
@@ -452,6 +475,7 @@ class App:
     def run_view(self, run: dict, base: dict | None = None) -> dict:
         view = {k: v for k, v in run.items() if k not in ("trace",)}
         view["bambu_studio"] = studio_of(run)
+        view["slicer_label"] = slicers.label_of(view["bambu_studio"]) if view["bambu_studio"] else None
         view["goals"] = self.goals_of(run, base)
         if self.hub.worker.current == (self.id, run["id"]):
             view["active"] = True
@@ -491,16 +515,16 @@ class App:
         if run["source_sha"] != self.runs.source_sha:
             raise ProjectError("this run is from an earlier version of the file")
         if not self.runs.measured_now(run):
-            raise ProjectError(f"this run was measured with Bambu Studio {studio_of(run)}; "
-                               f"re-measure it with {self.runs.studio} first")
+            raise ProjectError(f"this run was measured with {slicers.label_of(studio_of(run))}; "
+                               f"re-measure it with {slicers.label_of(self.runs.studio)} first")
         dest_path = Path(os.path.expanduser(dest))
         if dest_path.suffix.lower() != ".3mf":
             dest_path = dest_path.with_name(dest_path.name + ".3mf")
         project = self.project
         data = project.build(self.changes_of(run))
-        res = bambu.slice_bytes(data, run["plate"])  # from cache: same bytes, same numbers
+        res = slicing.slice_bytes(data, run["plate"], slicer=project.slicer)  # from cache: same bytes, same numbers
         base = self.baseline(run["plate"])
-        base_res = bambu.slice_bytes(project.source_bytes(), run["plate"])
+        base_res = slicing.slice_bytes(project.source_bytes(), run["plate"], slicer=project.slicer)
         planned = [PlannedChange(c, "print-wide" if c.object_id is None else f"object {c.object_id}", "", False)
                    for c in self.changes_of(run)]
         trial = Trial(run["plate"], planned, base_res, res, data)
@@ -588,14 +612,14 @@ def choose_project(start_dir: Path) -> str | None:
     ], [str(start_dir)])
 
 
-def choose_save_path(start_dir: Path, name: str) -> str | None:
+def choose_save_path(start_dir: Path, name: str, prompt: str = "Save this variant as") -> str | None:
     return _osascript([
         "on run argv",
         "activate",
-        'return POSIX path of (choose file name with prompt "Save this variant as" '
+        'return POSIX path of (choose file name with prompt (item 3 of argv) '
         "default name (item 2 of argv) default location (POSIX file (item 1 of argv) as alias))",
         "end run",
-    ], [str(start_dir), name])
+    ], [str(start_dir), name, prompt])
 
 
 # ---- open projects -------------------------------------------------------------------
@@ -621,17 +645,20 @@ class Hub:
         self.quit = None  # set by make_server()
         self.stopping = False
         self.worker = Worker(self)
+        from .calibration import Calibrations
+        self.calibrations = Calibrations(DATA / "calibration.json")  # test prints, for every project
         if start_worker:
             self.worker.start()
             threading.Thread(target=self._tick, daemon=True).start()
 
     def _tick(self) -> None:
-        """Advance optimizations (measure, then combine) without anyone watching the page."""
+        """Advance optimizations and color plans (measure, then combine) without anyone watching the page."""
         while not self.stopping:
             for app in list(self.apps.values()):
                 try:
                     app.sync_version()
                     app.optimizations.tick()
+                    app.colorplans.tick()
                 except Exception:  # a broken optimization must not stop the others
                     traceback.print_exc()
             time.sleep(2)
@@ -881,7 +908,7 @@ class Handler(BaseHTTPRequestHandler):
             self._error(404, str(e))
         except WrongMediaType as e:
             self._error(415, str(e))
-        except (ProjectError, ValueError, KeyError, FileNotFoundError, bambu.SliceError) as e:
+        except (ProjectError, ValueError, KeyError, FileNotFoundError, slicing.SliceError) as e:
             self._error(400, str(e))
         except Exception as e:
             print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {method} {self.path} failed:\n{traceback.format_exc()}",
@@ -934,13 +961,12 @@ class Handler(BaseHTTPRequestHandler):
     def _projects(self, method: str, route: list[str]) -> None:
         hub = self.hub
         if not route and method == "GET":
-            try:
-                studio = bambu.studio_version()
-            except bambu.SliceError:
-                studio = None
+            found = [{"id": x.id, "name": x.name, "version": x.version(), "installed": x.installed(),
+                      "cli": str(x.cli()), "hint": x.setup_hint()} for x in slicers.ALL]
             return self._json({"projects": hub.recent(), "waiting": hub.waiting(), "home": str(Path.home()),
-                               "bambu_studio": studio, "bambu_cli": str(bambu.cli_path()),
-                               "setup_hint": paths.setup_hint(), "dialogs": paths.MAC, "stale": stale_code()})
+                               "bambu_studio": slicers.BAMBU.version(), "bambu_cli": str(slicers.BAMBU.cli()),
+                               "slicers": found, "setup_hint": paths.setup_hint(), "dialogs": paths.MAC,
+                               "stale": stale_code()})
         if not route and method == "POST":
             app = hub.open(str(self._body().get("path") or ""))
             return self._json({"id": app.id, "name": app.path.name})
@@ -1165,7 +1191,7 @@ def _take_lock(port: int):
 
 def serve(project_path: Path | None = None, port: int = 8765, host: str = "127.0.0.1") -> None:
     lock = _take_lock(port)
-    bambu.cleanup_work_dirs()
+    slicing.cleanup_work_dirs()
     try:
         httpd, hub = make_server(port, host)
     except OSError as e:
@@ -1187,7 +1213,7 @@ def serve(project_path: Path | None = None, port: int = 8765, host: str = "127.0
         pass
     finally:
         hub.stopping = True
-        stopped = bambu.stop_all()
+        stopped = slicing.stop_all()
         httpd.server_close()
         os.close(lock)
         print("slicer-optimizer: stopped" + (f" (stopped {stopped} slice in progress; it continues next time)"

@@ -22,7 +22,7 @@ if _LOCAL.is_file():
 
 # The tests slice into a cache of their own, next to the app's (slicer-optimizer-tests): what they
 # check never depends on what the app happened to slice, and they never fill the app's cache.
-# Set before anything imports bambu, which reads it once. SLICER_OPT_CACHE moves it.
+# Set before anything imports slicing, which reads it once. SLICER_OPT_CACHE moves it.
 if not os.environ.get("SLICER_OPT_CACHE"):
     from slicer_optimizer import paths as _paths
     _app_cache = _paths.cache_dir()

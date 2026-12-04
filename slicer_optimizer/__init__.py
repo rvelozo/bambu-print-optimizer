@@ -1,3 +1,3 @@
-"""Measure Bambu Studio print settings with the real slicer."""
+"""Measure Bambu Studio and Snapmaker Orca print settings with the real slicer."""
 
-__version__ = "0.1.0"
+__version__ = "2.0.0"

@@ -19,6 +19,10 @@ from .project3mf import Project, ProjectError
 CATALOG = json.loads((Path(__file__).parent / "catalog.json").read_text())
 GOALS = CATALOG["goals"]
 KNOBS = {k["key"]: k for k in CATALOG["knobs"]}
+# Multi-color settings (the Colors tab): kept out of Optimize and Designer, named like the others
+COLOR_KNOBS = {k["key"]: k for k in CATALOG.get("color_knobs", [])}
+for _k, _v in COLOR_KNOBS.items():
+    KNOBS.setdefault(_k, _v)
 
 
 def _norm(v) -> str | None:

@@ -87,16 +87,16 @@ class HubTest(unittest.TestCase):
         slicing, release = threading.Event(), threading.Event()
         res = SimpleNamespace(folder=Path(self.tmp.name), sha256="0" * 64, total_s=100.0, model_s=90.0, grams=10.0,
                               support_s=0.0, noise_s=0.0, samples=1, tolerance_s=0.5, wall_s=1.0, feature_s={},
-                              version="02.08.02.61")
+                              version="02.08.02.61", tool_changes=None, layers=None, filament_g={})
         analysis = {"flow": {"cap": None, "near_cap_s": 0.0}, "filament": {}, "quality": None, "layers": []}
 
-        def slice_bytes(data, plate, repeats=1):
+        def slice_bytes(data, plate, repeats=1, **kw):
             slicing.set()
             release.wait(5)
             return res
 
-        originals = (self.server.bambu.slice_bytes, self.server.layers.load_or_build)
-        self.server.bambu.slice_bytes = slice_bytes
+        originals = (self.server.slicing.slice_bytes, self.server.layers.load_or_build)
+        self.server.slicing.slice_bytes = slice_bytes
         self.server.layers.load_or_build = lambda folder, plate: analysis
         try:
             hub = self.server.Hub(start_worker=False)
@@ -118,7 +118,7 @@ class HubTest(unittest.TestCase):
             while app.runs.runs[second["id"]]["status"] != "done" and time.time() - t0 < 5:
                 time.sleep(0.02)
         finally:
-            self.server.bambu.slice_bytes, self.server.layers.load_or_build = originals
+            self.server.slicing.slice_bytes, self.server.layers.load_or_build = originals
         self.assertTrue(hub.worker.is_alive())
         self.assertEqual(app.runs.runs[second["id"]]["status"], "done")
         self.assertNotIn(first["id"], app.runs.runs)  # stays removed
@@ -128,8 +128,8 @@ class HubTest(unittest.TestCase):
         app = self.hub.open(self.file)
         run = app.runs.add(1, [{"key": "bridge_speed", "value": "80", "object_id": None}], None, "search")
         sliced = SimpleNamespace(sha256="0" * 64, total_s=100.0, grams=10.0)
-        original = self.server.bambu.slice_bytes
-        self.server.bambu.slice_bytes = lambda data, plate, **kw: sliced
+        original = self.server.slicing.slice_bytes
+        self.server.slicing.slice_bytes = lambda data, plate, **kw: sliced
         try:
             out = Path(self.tmp.name) / "out"
             out.mkdir()
@@ -137,7 +137,7 @@ class HubTest(unittest.TestCase):
             app.save_run(run, str(out / "variant"), overwrite=True)  # saved again: listed once
             second = app.save_run(run, str(out / "other.3mf"), overwrite=False)
         finally:
-            self.server.bambu.slice_bytes = original
+            self.server.slicing.slice_bytes = original
         saved = app.runs.runs[run["id"]]
         self.assertTrue(saved["pinned"])
         self.assertEqual(saved["saved_as"], [first["saved"], second["saved"]])

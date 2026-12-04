@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from slicer_optimizer import bambu, gcode, layers, quality
+from slicer_optimizer import slicing, gcode, layers, quality
 
 from . import shapes
 
@@ -147,7 +147,7 @@ class Score(unittest.TestCase):
         self.assertIsNone(quality.score({**self.BASE, "v": quality.VERSION - 1}, self.BASE))
 
 
-@unittest.skipUnless(bambu.cli_path().exists(), "needs Bambu Studio")
+@unittest.skipUnless(slicing.cli_path().exists(), "needs Bambu Studio")
 class OnBambuSlices(unittest.TestCase):
     """The shapes sliced by Bambu Studio (P2S, 0.20mm Standard: overhang speeds 50, 30 and 10 mm/s)."""
 
@@ -165,7 +165,7 @@ class OnBambuSlices(unittest.TestCase):
     def slice(self, name, tris):
         if name not in self.made:
             path = shapes.project(name, tris, Path(self.dir.name))
-            res = bambu.slice_bytes(path.read_bytes(), 1)
+            res = slicing.slice_bytes(path.read_bytes(), 1)
             self.made[name] = res.folder
         return self.made[name]
 

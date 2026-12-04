@@ -1,5 +1,5 @@
 // The prints tab: log what really happened (time from the printer, weight from a
-// scale, outcome, issues, test pieces) and see how Bambu's estimates compare.
+// scale, outcome, issues, test pieces) and see how the slicer's estimates compare.
 import { fmtTime } from "./charts.js";
 
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
@@ -26,7 +26,7 @@ function start(app) {
     <div class="p-grid">
       <form id="p-form" class="p-form" autocomplete="off">
         <h2>Log a print</h2>
-        <p class="muted small">After printing, record what the printer and a scale say. Bambu's estimate for the run you pick is filled in for you.</p>
+        <p class="muted small">After printing, record what the printer and a scale say. The slicer's estimate for the run you pick is filled in for you.</p>
         <label class="field">Which run did you print? <select id="p-run"></select></label>
         <label class="field">Print time on the printer <input type="text" id="p-time" placeholder="2h10m"></label>
         <label class="field">Weight on a scale, grams (optional) <input type="text" id="p-weight" placeholder="129.5"></label>
@@ -42,7 +42,7 @@ function start(app) {
         <p id="p-error" class="error" role="alert"></p>
       </form>
       <div>
-        <h2>How Bambu's estimates compare</h2>
+        <h2>How the slicer's estimates compare</h2>
         <div id="p-cal"></div>
         <h2 class="d-h">Logged prints</h2>
         <div id="p-list"></div>
@@ -72,7 +72,7 @@ async function render(app) {
   const runs = app.state.runs.filter((r) => r.status === "done" && (r.kind !== "search" || r.pinned || r.saved_as?.length))
     .sort((a, b) => a.plate - b.plate || (a.kind === "baseline" ? -1 : 1));
   const keep = sel.value;
-  sel.innerHTML = runs.map((r) => `<option value="${r.id}">Plate ${r.plate}: ${esc(r.label)} (Bambu says ${fmtTime(r.metrics.total_s)})</option>`).join("");
+  sel.innerHTML = runs.map((r) => `<option value="${r.id}">Plate ${r.plate}: ${esc(r.label)} (slicer says ${fmtTime(r.metrics.total_s)})</option>`).join("");
   sel.value = keep && runs.find((r) => r.id === keep) ? keep : (runs.find((r) => r.id === app.state.A)?.id || runs[0]?.id || "");
   const issues = document.getElementById("p-issues");
   if (!issues.children.length) {
@@ -86,13 +86,13 @@ function renderCalibration() {
   const box = document.getElementById("p-cal");
   const rows = ui.data.calibration;
   if (!rows.length) {
-    box.innerHTML = `<p class="muted">Nothing logged yet. Each finished print with its real time shows how far Bambu's estimate is from your printer, per filament.</p>`;
+    box.innerHTML = `<p class="muted">Nothing logged yet. Each finished print with its real time shows how far the slicer's estimate is from your printer, per filament.</p>`;
     return;
   }
   box.innerHTML = rows.map((c) => {
     const t = c.time, w = c.weight;
     return `<p><strong>${esc(c.filament || "Unknown filament")}</strong> on ${esc(c.printer || "your printer")}: ` +
-      (t ? `prints take <strong>${pct(t.ratio)}</strong> against Bambu's estimate (${t.n} print${t.n === 1 ? "" : "s"}, ${pct(t.lo)} to ${pct(t.hi)})` : "no times logged") +
+      (t ? `prints take <strong>${pct(t.ratio)}</strong> against the slicer's estimate (${t.n} print${t.n === 1 ? "" : "s"}, ${pct(t.lo)} to ${pct(t.hi)})` : "no times logged") +
       (w ? `; parts weigh ${pct(w.ratio)} against the slicer (${w.n})` : "") + `.</p>`;
   }).join("") + `<p class="muted small">Failed prints are left out. One print is a hint, several are a measurement.</p>`;
 }
@@ -101,7 +101,7 @@ function renderList(app) {
   const box = document.getElementById("p-list");
   const items = ui.data.prints;
   if (!items.length) { box.innerHTML = `<p class="muted small">None yet.</p>`; return; }
-  box.innerHTML = `<table class="table"><tr><th>Date</th><th>What</th><th>Bambu</th><th>Actual</th><th>Diff</th><th>Outcome</th><th>Notes</th><th></th></tr>` +
+  box.innerHTML = `<table class="table"><tr><th>Date</th><th>What</th><th>Slicer</th><th>Actual</th><th>Diff</th><th>Outcome</th><th>Notes</th><th></th></tr>` +
     items.map((p) => {
       const diff = p.actual_s && p.predicted_s ? pct(p.actual_s / p.predicted_s) : "";
       const notes = [p.issues.join(", "), p.note].filter(Boolean).join(". ");

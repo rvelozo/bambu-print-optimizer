@@ -85,7 +85,7 @@ function drawMap(app) {
   const d = ui.mapLayer;
   ctx.lineWidth = 1;
   for (let i = 0; i < d.nExt; i++) {
-    const o = i * 10;
+    const o = i * d.stride;
     ctx.strokeStyle = featureColor(ui.mapFeatures[d.ext[o + 9]]);
     ctx.beginPath();
     ctx.moveTo(d.ext[o] * s + ox, oy - d.ext[o + 1] * s);

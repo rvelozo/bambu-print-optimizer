@@ -79,7 +79,7 @@
             <option value="feature">Feature</option>
             <option value="speed">Speed</option>
             <option value="flow">Flow</option>
-            <option value="width">Line width</option>
+            <option value="width">Line width</option><option value="filament">Filament</option>
           </select>
         </label>
         <label class="check"><input type="checkbox" id="show-travel" aria-label="Show travel moves"> Travel moves</label>
@@ -97,7 +97,7 @@
     </section>
 
     <section id="tab-time" class="tab" role="tabpanel" hidden>
-      <p class="muted">Seconds per layer from the time model (it matches Bambu Studio's estimate). Click a bar to open that layer.</p>
+      <p class="muted">Seconds per layer from the time model (it matches the slicer's estimate). Click a bar to open that layer.</p>
       <div id="time-chart" class="chart"></div>
       <div id="time-slowest"></div>
     </section>
@@ -111,7 +111,7 @@
     <section id="tab-features" class="tab" role="tabpanel" hidden>
       <div id="feature-chart" class="chart"></div>
       <h3>Time model check</h3>
-      <p class="muted">Bambu Studio's own numbers next to this tool's estimate for the same G-code.</p>
+      <p class="muted">The slicer's own numbers next to this tool's estimate for the same G-code.</p>
       <div id="feature-check"></div>
     </section>
   </main>
@@ -123,5 +123,6 @@
 <script type="module" src="/web/section.js"></script>
 <script type="module" src="/web/view3d.js"></script>
 <script type="module" src="/web/prints.js"></script>
+<script type="module" src="/web/multicolor.js"></script>
 </body>
 </html>

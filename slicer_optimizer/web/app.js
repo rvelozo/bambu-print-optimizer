@@ -98,7 +98,7 @@ function renderRuns(force = true) {
       numbers = `${fmtTime(m.total_s)}${bm ? deltaSpan(m.total_s, bm.total_s, fmtDelta) : ""}, ` +
                 `${m.grams.toFixed(2)} g${bm ? deltaSpan(m.grams, bm.grams, null, " g") : ""}`;
       if (m.support_s > 0) numbers += `, <span class="bad">supports ${fmtTime(m.support_s)}</span>`;
-      if (r.bambu_studio) numbers += ` <span class="run-version" title="Sliced with Bambu Studio ${escapeHtml(r.bambu_studio)}">· Bambu ${escapeHtml(r.bambu_studio)}</span>`;
+      if (r.slicer_label) numbers += ` <span class="run-version" title="Sliced with ${escapeHtml(r.slicer_label)}">· ${escapeHtml(r.slicer_label)}</span>`;
     }
     const status = r.status === "done" ? "" :
       r.status === "error" ? `<div class="run-status error">${escapeHtml(r.error || "failed")}</div>` :
@@ -207,7 +207,7 @@ function renderOlder(n) {
 
 let otherState = "";
 function renderOtherVersion(note) {
-  // Runs another Bambu Studio measured: hidden, never compared with this version's slices
+  // Runs another version of the slicer measured: hidden, never compared with this version's slices
   const box = $("runs-other");
   const key = JSON.stringify(note);
   if (key === otherState) return;
@@ -216,7 +216,7 @@ function renderOtherVersion(note) {
   if (!note) { box.innerHTML = ""; return; }
   const n = note.n, s = n === 1 ? "" : "s";
   const minutes = Math.max(1, Math.round(note.estimate_s / 60));
-  box.innerHTML = `${n} run${s} measured with Bambu Studio ${escapeHtml(note.versions.join(", "))} ${n === 1 ? "is" : "are"} hidden:
+  box.innerHTML = `${n} run${s} measured with ${escapeHtml(note.versions.join(", "))} ${n === 1 ? "is" : "are"} hidden:
     another version slices the same file to other times, so ${n === 1 ? "it isn't" : "they aren't"} compared with ${escapeHtml(note.installed)}.
     <button type="button" class="link" id="remeasure">Re-measure ${n} run${s} with ${escapeHtml(note.installed)} (≈ ${minutes} min, estimate)</button>`;
   $("remeasure").onclick = async () => {
@@ -257,7 +257,8 @@ async function layerOf(run, index) {
   const key = `${run.id}:${index}`;
   if (!layerCache.has(key)) {
     if (layerCache.size > 40) layerCache.delete(layerCache.keys().next().value);
-    layerCache.set(key, parseLayer(await api(`runs/${run.id}/layer/${index}`)));
+    const an = await analysisOf(run);
+    layerCache.set(key, parseLayer(await api(`runs/${run.id}/layer/${index}`), (an && an.ext_fields || []).length || undefined));
   }
   return layerCache.get(key);
 }
@@ -334,15 +335,35 @@ async function renderLayers(a, b, aa, ab) {
   }
   view.set({ a: da, b: db, featuresA: aa.features, featuresB: ab ? ab.features : [], colorBy: state.colorBy,
              showTravel: state.showTravel, overlay: state.overlay && !!db, cap: aa.flow.cap,
-             seamsA: la.seams, seamsB: lb ? lb.seams : [], showSeams: state.showSeams });
+             seamsA: la.seams, seamsB: lb ? lb.seams : [], showSeams: state.showSeams,
+             filamentColors: filamentColors(aa) });
   $("cap-a").textContent = state.overlay && db ? `A (blue) and B (orange), ${fmtTime(la.time_s)} vs ${fmtTime(lb.time_s)}` : `A  ${fmtTime(la.time_s)} on this layer`;
   $("cap-b").textContent = lb ? `B  ${fmtTime(lb.time_s)} on this layer` : "";
   renderLegend(aa, la, ab && lb);
 }
 
+// slot (1-based) -> the filament's color, from the slicer's settings
+export function filamentColors(an) {
+  const out = {};
+  for (const f of (an && an.filament && an.filament.filaments) || []) if (f.colour) out[f.slot] = f.colour;
+  return out;
+}
+
 function renderLegend(aa, la, lb) {
   const box = $("legend");
   if (state.overlay && lb) { box.innerHTML = `<span><span class="sw" style="background:var(--a)"></span>A</span><span><span class="sw" style="background:var(--b)"></span>B</span>`; return; }
+  if (state.colorBy === "filament") {
+    const colors = filamentColors(aa);
+    const names = Object.fromEntries(((aa.filament && aa.filament.filaments) || []).map((f) => [f.slot, f.name]));
+    const on = la.visits || [];
+    box.innerHTML = on.length ? on.map((v) => {
+      const slot = v.tool + 1, mm3 = v.part + v.tower + v.support + (v.other || 0);
+      return `<span title="${escapeHtml(names[slot] || "")}"><span class="sw" style="background:${colors[slot] || "#ccc"}"></span>Filament ${slot}: ` +
+        `${mm3.toFixed(0)} mm³${v.tower ? `, ${Math.round(100 * v.tower / mm3)}% on the prime tower` : ""}</span>`;
+    }).join("") + `<span class="muted">in the order they print on this layer</span>`
+      : `<span class="muted">Nothing printed on this layer</span>`;
+    return;
+  }
   if (state.colorBy === "feature") {
     const roles = Object.entries(la.time_by_role).filter(([k]) => k !== "Undefined").sort((x, y) => y[1] - x[1]);
     const travel = la.time_by_role["Undefined"];
@@ -405,7 +426,7 @@ function renderFlow(aa, ab) {
   if (!aa.flow.cap) {
     const caps = (aa.filament.filaments || []).map((f) => `${f.max_flow ?? "none"} (filament ${f.slot})`).join(", ");
     $("flow-notes").innerHTML = aa.filament.caps_differ
-      ? `<p>The filaments on this plate have different flow caps: ${escapeHtml(caps)} mm³/s. Time near the cap isn't measured, because which filament prints each line isn't tracked yet.</p>`
+      ? `<p>The filaments on this plate have different flow caps: ${escapeHtml(caps)} mm³/s. Time near the cap is measured only when every filament on the plate has the same cap.</p>`
       : `<p>The filament profile sets no max volumetric speed, so there is no cap to compare against.</p>`;
     return;
   }
@@ -422,18 +443,21 @@ function renderFeatures(a, aa, ab) {
   names.sort((x, y) => (fa[y] || 0) - (fa[x] || 0));
   const rows = names.map((k) => ({ label: k === "Undefined" ? "Travel" : k, a: fa[k] || 0, b: fb[k] || 0, color: k === "Undefined" ? "#38489b" : featureColor(k) }));
   featureBars($("feature-chart"), rows, { hasB: !!ab });
-  const slicer = a.metrics.feature_s;
+  const name = state.project.slicer ? state.project.slicer.name : "Bambu Studio";
   const tot = aa.bambu_total_s ?? aa.total_s;
-  const fs = aa.bambu_time_by_feature || fa;  // added up as Bambu Studio does, to compare like with like
+  const fs = aa.bambu_time_by_feature || fa;  // added up as the slicer does, to compare like with like
+  // Snapmaker Orca reports no time per feature (its numbers are then this tool's own): only the totals compare
+  const slicer = a.metrics.feature_s_from === "model" ? {} : a.metrics.feature_s;
   const keys = Object.keys(slicer).filter((k) => slicer[k] >= 0.5).sort((x, y) => slicer[y] - slicer[x]);
-  $("feature-check").innerHTML = `<table class="table"><tr><th>Feature</th><th>Bambu Studio</th><th>This tool</th><th>Difference</th></tr>` +
+  $("feature-check").innerHTML = `<table class="table"><tr><th>Feature</th><th>${escapeHtml(name)}</th><th>This tool</th><th>Difference</th></tr>` +
     keys.map((k) => {
       const ours = fs[k] ?? 0;
       const pct = slicer[k] ? (100 * (ours - slicer[k]) / slicer[k]) : 0;
       return `<tr><td>${k}</td><td>${slicer[k].toFixed(1)} s</td><td>${ours.toFixed(1)} s</td><td>${pct >= 0 ? "+" : "−"}${Math.abs(pct).toFixed(2)}%</td></tr>`;
     }).join("") +
     `<tr><td>Total</td><td>${a.metrics.total_s.toFixed(1)} s</td><td>${tot.toFixed(1)} s</td><td>${((d) => `${d >= 0 ? "+" : "−"}${Math.abs(d).toFixed(2)}%`)((100 * (tot - a.metrics.total_s)) / a.metrics.total_s)}</td></tr></table>` +
-    `<p class="muted small">Bambu Studio adds these times up in single precision, which loses seconds on plates with many tiny moves, so this table adds them up the same way. The exact total is ${fmtTime(aa.total_s)}; the other views use exact sums.</p>`;
+    (a.metrics.feature_s_from === "model" ? `<p class="muted small">${escapeHtml(name)} reports only its total; the split by feature in these views is this tool's time model, which gives the total above.</p>` : "") +
+    `<p class="muted small">${escapeHtml(name)} adds these times up in single precision, which loses seconds on plates with many tiny moves, so this table adds them up the same way. The exact total is ${fmtTime(aa.total_s)}; the other views use exact sums.</p>`;
 }
 
 // ---- tabs and controls --------------------------------------------------------------
@@ -515,7 +539,7 @@ function setRowSetting(row, s) {
       (s.unit ? `<span class="unit">${escapeHtml(s.unit)}</span>` : "");
   }
   row.querySelector(".now").textContent = `Now ${valueText(s)}, ${sourceText(s.source)}` +
-    (s.default != null && s.default !== now ? `. Bambu's default: ${valueText(s, s.default)}` : "");
+    (s.default != null && s.default !== now ? `. The preset's default: ${valueText(s, s.default)}` : "");
   row.querySelector(".now").title = s.tooltip || "";
 }
 
@@ -577,7 +601,10 @@ async function start() {
   if (!PID) { location.replace("/"); return; }
   state.project = await api("project");
   $("project-name").textContent = state.project.name;
-  $("project-meta").textContent = `${state.project.printer}, ${state.project.process}. Saved by Bambu Studio ${state.project.studio_version}; slicing with ${state.project.bambu_studio}.`;
+  const sl = state.project.slicer || { name: "Bambu Studio", version: state.project.bambu_studio, installed: true };
+  const saved = (state.project.application || "").replace(/[-_]/g, " ") || `version ${state.project.studio_version}`;
+  $("project-meta").textContent = `${state.project.printer}, ${state.project.process}. Saved by ${saved}; ` +
+    (sl.installed ? `slicing with ${sl.name} ${sl.version}.` : `${sl.name} isn't installed, so nothing can be sliced: ${sl.hint}.`);
   document.title = `${state.project.name} – slicer optimizer`;
   $("quit").onclick = () => quitApp(state.waiting || 0);
   enableDrop((msg) => window.alert(msg));

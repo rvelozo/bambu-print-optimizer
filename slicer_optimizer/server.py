@@ -237,10 +237,11 @@ class App:
         self.project: Project | None = None
         self.stat: tuple[int, int] | None = None
         self._disk: tuple[tuple[int, int], str] | None = None  # (stat, sha) of the file as last checked
-        from . import designer, optimize, overview
+        from . import designer, multicolor, optimize, overview
         designer.register(self)
         optimize.register(self)
         overview.register(self)
+        multicolor.register(self)
         # Hub._create calls load() once the hub knows this project, so the worker can find
         # the runs load() queues.
 

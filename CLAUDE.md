@@ -44,6 +44,8 @@ multi-filament project) point at copies; otherwise they skip.
 | `slicer_optimizer/catalog.json` | Goals and the settings the designer can search, with values and plain-language notes |
 | `slicer_optimizer/metrics.py` | Goal metrics per run (time, weight, cost, stiffness proxy, time at the flow cap) |
 | `slicer_optimizer/overview.py` | What a file is tuned for: its differences from the printer's default process (print-wide, objects, parts, filaments), the default rebuilt as a "reference" run, one-setting "revert" runs, the verdict |
+| `slicer_optimizer/paint.py` | Reads painted triangles (`paint_color`, the slicer's TriangleSelector encoding) from the 3MF without slicing: area per filament on sides / tops / bottoms, layers per color, predicted tool changes, base candidates; cached per file |
+| `slicer_optimizer/multicolor.py` | Server side of the Colors tab (`GET paint`, read in a background thread) |
 | `slicer_optimizer/quality.py` | Quality proxy from the toolpaths (steps on slopes, outer wall speed, speed over air, top surface), and its score against the current settings |
 | `slicer_optimizer/search.py` | Sensitivity and grid candidates, Pareto front, weighted-Chebyshev pick |
 | `slicer_optimizer/designer.py` | Server side of the designer: searches whose candidates are ordinary runs |

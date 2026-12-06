@@ -7,12 +7,18 @@ system value of every setting, and tells process, filament and printer keys apar
 Every function takes the slicer whose presets to read (Bambu Studio's by
 default). Some Snapmaker files start with a UTF-8 byte-order mark, and presets
 can be renamed ("renamed_from" names the old name a project may still carry).
+
+What is read is kept per slicer for as long as that slicer stays as it is
+(Slicer.stamp: its version and its presets folder). The app runs for days, and
+a slicer installed or updated meanwhile must not be answered from the presets
+of before: its slices would be recorded under the new version with the old
+presets' values.
 """
 
 from __future__ import annotations
 
 import json
-from functools import lru_cache
+import threading
 from pathlib import Path
 
 from . import slicers
@@ -20,7 +26,18 @@ from . import slicers
 META_KEYS = {"name", "inherits", "from", "type", "setting_id", "instantiation", "description",
              "renamed_from", "version", "is_custom_defined", "include"}
 
-VENDOR = "BBL"  # Bambu Lab's own folder, searched first for Bambu Studio
+_kept: dict[str, tuple[tuple, dict]] = {}   # slicer id -> (its stamp, what was read under that stamp)
+_kept_lock = threading.Lock()
+
+
+def _memo(slicer: slicers.Slicer) -> dict:
+    """What was read from this slicer's presets since it last changed (empty right after a change)."""
+    stamp = slicer.stamp()
+    with _kept_lock:
+        held = _kept.get(slicer.id)
+        if held is None or held[0] != stamp:
+            held = _kept[slicer.id] = (stamp, {})
+        return held[1]
 
 
 def profiles_root(slicer: slicers.Slicer | None = None) -> Path:
@@ -31,31 +48,37 @@ def _read(path: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8-sig"))
 
 
-@lru_cache(maxsize=None)
 def _vendors(kind: str, slicer: slicers.Slicer = slicers.BAMBU) -> dict[str, dict[str, Path]]:
     """Each vendor's presets of this kind by name, the slicer's own vendor first."""
-    out: dict[str, dict[str, Path]] = {}
-    root = profiles_root(slicer)
-    if root.is_dir():
-        for vendor in sorted(root.iterdir(), key=lambda v: (v.name != slicer.vendor, v.name)):
-            folder = vendor / kind
-            if folder.is_dir():
-                out[vendor.name] = {f.stem: f for f in folder.glob("*.json")}
+    memo = _memo(slicer)
+    out = memo.get(("vendors", kind))
+    if out is None:
+        out = {}
+        root = profiles_root(slicer)
+        if root.is_dir():
+            for vendor in sorted(root.iterdir(), key=lambda v: (v.name != slicer.vendor, v.name)):
+                folder = vendor / kind
+                if folder.is_dir():
+                    out[vendor.name] = {f.stem: f for f in folder.glob("*.json")}
+        memo[("vendors", kind)] = out
     return out
 
 
-@lru_cache(maxsize=None)
 def _renamed(kind: str, slicer: slicers.Slicer = slicers.BAMBU) -> dict[str, str]:
     """Old preset names (renamed_from) to the current ones, in the slicer's own vendor folder."""
-    out: dict[str, str] = {}
-    for name, path in _vendors(kind, slicer).get(slicer.vendor, {}).items():
-        try:
-            old = _read(path).get("renamed_from")
-        except (OSError, ValueError):
-            continue
-        for o in (old.split(";") if isinstance(old, str) else old or []):
-            if o.strip():
-                out.setdefault(o.strip(), name)
+    memo = _memo(slicer)
+    out = memo.get(("renamed", kind))
+    if out is None:
+        out = {}
+        for name, path in _vendors(kind, slicer).get(slicer.vendor, {}).items():
+            try:
+                old = _read(path).get("renamed_from")
+            except (OSError, ValueError):
+                continue
+            for o in (old.split(";") if isinstance(old, str) else old or []):
+                if o.strip():
+                    out.setdefault(o.strip(), name)
+        memo[("renamed", kind)] = out
     return out
 
 
@@ -75,7 +98,7 @@ def find(kind: str, name: str | None, slicer: slicers.Slicer | None = None,
          vendor_only: bool = False) -> str | None:
     """The current name of a system preset (following a rename), or None if it isn't one."""
     slicer = slicer or slicers.BAMBU
-    if not name:
+    if not name or not isinstance(name, str):   # a name that isn't text is a damaged file's
         return None
     own = _vendors(kind, slicer).get(slicer.vendor, {})
     if name in own:
@@ -87,16 +110,23 @@ def find(kind: str, name: str | None, slicer: slicers.Slicer | None = None,
     return name if _find(kind, name, None, slicer) is not None else None
 
 
-@lru_cache(maxsize=None)
 def resolve(kind: str, name: str | None, slicer: slicers.Slicer = slicers.BAMBU) -> dict | None:
     """Merged settings of a system preset and its ancestors, or None if it isn't a system preset.
 
     A preset inherits within its own vendor's folder, as the slicer resolves it:
     base presets such as fdm_process_common exist under many vendors with
     different values (looked up by name alone, Anker's was found first).
+    The result is shared between callers: read it, don't change it.
     """
-    if not name:
+    if not name or not isinstance(name, str):
         return None
+    memo = _memo(slicer)
+    if ("resolve", kind, name) not in memo:
+        memo[("resolve", kind, name)] = _resolve(kind, name, slicer)
+    return memo[("resolve", kind, name)]
+
+
+def _resolve(kind: str, name: str, slicer: slicers.Slicer) -> dict | None:
     merged: dict = {}
     seen = set()
     current = name
@@ -117,10 +147,11 @@ def resolve(kind: str, name: str | None, slicer: slicers.Slicer = slicers.BAMBU)
 
 
 def clear_cache() -> None:
-    """Forget the presets read so far (after a slicer update, and in tests that move the profiles)."""
-    _vendors.cache_clear()
-    _renamed.cache_clear()
-    resolve.cache_clear()
+    """Forget the presets read so far. A slicer that is installed, updated or pointed elsewhere is
+    noticed without this (see _memo); it is for presets edited in place, as tests do."""
+    slicers.forget_stamps()
+    with _kept_lock:
+        _kept.clear()
 
 
 def standalone(kind: str, name: str, slicer: slicers.Slicer = slicers.BAMBU) -> dict:

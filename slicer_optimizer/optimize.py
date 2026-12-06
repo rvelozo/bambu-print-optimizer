@@ -20,9 +20,10 @@ import json
 import math
 import threading
 import time
+import traceback
 import uuid
 
-from . import search
+from . import designer, search, stores
 from .project3mf import ProjectError
 
 DEFAULT_WEIGHTS = {"time_s": 3, "grams": 3, "stiffness": 3, "quality": 0, "cost": 0, "near_cap_s": 0}
@@ -32,7 +33,50 @@ QUALITY_SLACK = 0.2  # points of quality a limit forgives, above that noise
 MIN_EFFECT = 0.002  # a setting must move a goal by more than 0.2 % of its current value to be worth changing
 MAX_VALUES_PER_KNOB = 2  # besides the current one, in the combination stage
 MIN_BUDGET = 6
-MAX_POINTS = 400  # a designer search holds at most this many candidates
+MAX_POINTS = designer.MAX_CANDIDATES  # a designer search holds at most this many candidates
+LIMIT_KEYS = ("strength_pct", "max_time_s", "max_grams", "quality_pct")
+
+
+# ---- what a request may hold: checked before anything is stored -------------------------
+
+def _finite(v, what: str) -> float:
+    if isinstance(v, bool) or not isinstance(v, (int, float, str)):
+        raise ProjectError(f"{what} must be a number")
+    try:
+        x = float(v)
+    except ValueError:
+        raise ProjectError(f"{what} must be a number, not {v!r}") from None
+    if not math.isfinite(x) or x < 0:
+        raise ProjectError(f"{what} must be a number, zero or more")
+    return x
+
+
+def clean_weights(raw) -> dict:
+    """How much each goal matters, a number per goal (0: not chosen)."""
+    if not isinstance(raw, dict):
+        raise ProjectError("the priorities must be given per goal")
+    return {g: 0.0 if raw.get(g) in (None, "") else _finite(raw[g], f"the priority of {g}") for g in search.GOALS}
+
+
+def clean_limits(raw) -> dict:
+    """The limits that were set, as numbers; an empty one is no limit."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ProjectError("the limits must be given by name")
+    return {k: _finite(raw[k], f"the limit {k}") for k in LIMIT_KEYS if raw.get(k) not in (None, "")}
+
+
+def clean_allowed(raw) -> list[str] | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, list) or not all(isinstance(k, str) for k in raw):
+        raise ProjectError("the settings to try must be a list of their keys")
+    return raw
+
+
+def clean_budget(raw) -> float | None:
+    return None if raw in (None, "", 0) else _finite(raw, "the time to spend slicing")
 
 
 # ---- pure planning functions (tested without slicing) ----------------------------------
@@ -283,15 +327,42 @@ def limits_for(raw: dict, base: dict) -> dict[str, tuple[str, float]]:
     return out
 
 
-def recommend(points: list[dict], weights: dict, limits: dict) -> dict:
+def limit_notes(raw: dict, base: dict) -> list[str]:
+    """What to say about a limit that was asked for and can't be held: limits_for leaves out a
+    strength limit when the current part's strength can't be measured (nothing to take 90 % of),
+    and a pick shown without a word would look as if it kept the limit."""
+    if base and raw.get("strength_pct") not in (None, "") and base.get("stiffness") is None:
+        return ["The strength limit wasn't applied: strength can't be measured on this part, so nothing "
+                "here says whether a result keeps it."]
+    return []
+
+
+def no_change(p: dict, base: dict, goals: list[str], tolerance: dict) -> bool:
+    """Whether a sliced candidate is the current settings as far as the chosen goals can tell:
+    within each one's threshold (the slicer's repeat noise, and 0.2 % of the current value)."""
+    return bool(goals) and all(p.get(g) is not None and base.get(g) is not None
+                               and abs(p[g] - base[g]) <= tolerance.get(g, 0.0) for g in goals)
+
+
+def recommend(points: list[dict], weights: dict, limits: dict, base_id: str | None = None,
+              tolerance: dict | None = None) -> dict:
     """The pick for these priorities and the best feasible point for each goal.
 
     Each goal's best comes from the Pareto front over all the chosen goals, so it
     is never a point another one beats (the lightest at 6209 s when 5077 s gives
     the same grams and stiffness). `points` are dicts of goals plus "run_id".
     Returns run ids.
+
+    With `base_id` (the current settings' point) and `tolerance` (thresholds()), a
+    candidate that no chosen goal can tell from the current settings stands down
+    for them: effects() already says such a change doesn't matter, and without
+    this a 3 s gain inside 17 s of noise was the recommendation whenever nothing
+    better was sliced.
     """
     goals = [g for g, w in weights.items() if w > 0]
+    base = next((p for p in points if p["run_id"] == base_id), None) if base_id is not None else None
+    if base is not None and tolerance is not None:
+        points = [p for p in points if p is base or not no_change(p, base, goals, tolerance)]
     i = search.pick(points, weights, limits)
     out = {"pick": points[i]["run_id"] if i is not None else None, "best_for": {}}
     ok = [p for p in points if search.feasible(p, limits) and all(p.get(g) is not None for g in goals)]
@@ -317,21 +388,32 @@ def measurable(weights: dict, base_goals: dict) -> dict:
 
 # ---- the store ---------------------------------------------------------------------------
 
+def _stored_ok(i) -> bool:
+    """A stored optimization with the fields its readers use (a hand-edited file may hold anything)."""
+    return (isinstance(i, dict) and isinstance(i.get("id"), str) and isinstance(i.get("plate"), int)
+            and i.get("stage") in ("baseline", "measure", "combine", "done") and isinstance(i.get("searches"), dict)
+            and isinstance(i.get("weights"), dict) and isinstance(i.get("source_sha"), str)
+            and isinstance(i.get("created"), (int, float)))
+
+
 class Optimizations:
     def __init__(self, app):
         self.app = app
         self.file = app.runs.dir / "optimizations.json"
         self.lock = threading.RLock()
-        self.items: dict[str, dict] = {}
-        if self.file.exists():
-            for item in json.loads(self.file.read_text()).get("optimizations", []):
-                self.items[item["id"]] = item
+        # one stage change at a time: the hub's tick, a new optimization's own first tick, Stop,
+        # Continue and Delete wait for each other (two ticks once made two searches for one stage)
+        self.ticking = threading.RLock()
+        found = stores.read_json(self.file, {}, "optimizations").get("optimizations", [])
+        self.items: dict[str, dict] = {i["id"]: i for i in found if _stored_ok(i)} if isinstance(found, list) else {}
 
     def save(self) -> None:
         with self.lock:
-            tmp = self.file.with_suffix(".tmp")
-            tmp.write_text(json.dumps({"optimizations": list(self.items.values())}, indent=1))
-            tmp.replace(self.file)
+            stores.write_json(self.file, {"optimizations": list(self.items.values())})
+
+    def loaded(self, item: dict) -> bool:
+        """Whether an optimization is of the version of the file that's loaded."""
+        return item["source_sha"] == self.app.runs.source_sha
 
     def current(self, plate: int | None = None) -> list[dict]:
         sha = self.app.runs.source_sha
@@ -358,9 +440,10 @@ class Optimizations:
         project = self.app.project
         project.plate(plate)
         cat = search.catalog_for(project, plate)
+        why = designer.not_sliced(self.app, plate)
+        if why is not None:   # says which: still slicing, failed, stopped, an empty plate, no slicer
+            return {"ready": False, "catalog": cat, "message": why[0], "waiting": why[1] == "wait"}
         base = self._baseline(plate)
-        if not base or base.get("status") != "done":
-            return {"ready": False, "catalog": cat, "message": "The plate's current settings are still being sliced."}
         knobs, skipped = choose_knobs(cat, base["metrics"], weights, set(allowed) if allowed is not None else None, limits)
         budget = self.budget_slices(plate, budget_s)
         measured, notes = fit_measure_budget(knobs, budget)
@@ -380,11 +463,14 @@ class Optimizations:
         self.app.project.plate(plate)
         if not self.app.project.plate(plate).object_ids:
             raise ProjectError(f"plate {plate} is empty: nothing to optimize")
-        weights = {g: float(weights.get(g, 0) or 0) for g in search.GOALS}
+        # checked before it's stored: a stored optimization with a limit of "2h" made every later
+        # listing of the plate fail, and one with a text budget failed on every tick
+        weights, limits = clean_weights(weights), clean_limits(limits)
+        allowed, budget_s = clean_allowed(allowed), clean_budget(budget_s)
         if not any(w > 0 for w in weights.values()):
             raise ProjectError("choose at least one goal")
         item = {"id": uuid.uuid4().hex[:10], "plate": plate, "created": time.time(), "weights": weights,
-                "limits": limits or {}, "allowed": allowed, "budget_s": budget_s, "stage": "baseline",
+                "limits": limits, "allowed": allowed, "budget_s": budget_s, "stage": "baseline",
                 "searches": {}, "skipped": [], "notes": [], "source_sha": self.app.runs.source_sha}
         with self.lock:
             self.items[item["id"]] = item
@@ -395,40 +481,56 @@ class Optimizations:
     def update(self, oid: str, weights: dict | None, limits: dict | None) -> dict:
         """New priorities or limits re-rank what was already sliced; nothing is re-sliced."""
         item = self.items[oid]
+        weights = clean_weights(weights) if weights is not None else None
+        limits = clean_limits(limits) if limits is not None else None
         with self.lock:
             if weights is not None:
-                item["weights"] = {g: float(weights.get(g, 0) or 0) for g in search.GOALS}
+                item["weights"] = weights
             if limits is not None:
                 item["limits"] = limits
             self.save()
         return self.view(item)
 
+    def _searches(self, item: dict) -> list[str]:
+        return [sid for sid in item["searches"].values() if sid in self.app.searches.items]
+
     def stop(self, oid: str) -> dict:
-        item = self.items[oid]
-        for sid in item["searches"].values():
-            if sid in self.app.searches.items:
-                self.app.searches.cancel(sid)
-        with self.lock:
-            item["stopped"] = True
-            self.save()
+        with self.ticking:
+            item = self.items[oid]
+            with self.lock:
+                item["stopped"] = True   # first: its searches no longer count as waiting for their runs
+                self.save()
+            sids = self._searches(item)
+            for sid in sids:   # slices another optimization, search or color plan waits for stay queued
+                self.app.searches.stop(sid, together=sids)
         return self.view(item)
 
     def resume(self, oid: str) -> dict:
-        item = self.items[oid]
-        for sid in item["searches"].values():
-            if sid in self.app.searches.items:
+        with self.ticking:
+            item = self.items[oid]
+            with self.lock:
+                item["stopped"] = False
+                self.save()
+            for sid in self._searches(item):
                 self.app.searches.resume(sid)
-        with self.lock:
-            item["stopped"] = False
-            self.save()
         self.tick()
         return self.view(item)
 
     def delete(self, oid: str) -> None:
-        self.stop(oid)
-        with self.lock:
-            self.items.pop(oid, None)
-            self.save()
+        """Stop it and forget it, its searches with it (they'd stay in the Designer's list with
+        no optimization to belong to); the runs stay, like any others."""
+        with self.ticking:
+            item = self.items.get(oid)
+            if item is None:
+                return
+            with self.lock:
+                item["stopped"] = True
+            sids = self._searches(item)
+            for sid in sids:
+                self.app.searches.remove(sid, together=sids)
+            with self.lock:
+                self.items.pop(oid, None)
+                self.save()
 
     def _search_done(self, sid: str) -> bool:
         s = self.app.searches.items.get(sid)
@@ -439,15 +541,22 @@ class Optimizations:
 
     def tick(self) -> None:
         """Move every unfinished optimization on to its next stage when it can."""
-        for item in self.current():
-            if item.get("stopped") or item["stage"] == "done":
-                continue
-            try:
-                self._advance(item)
-            except ProjectError as e:
-                with self.lock:
-                    item["stage"], item["error"] = "done", str(e)
-                    self.save()
+        with self.ticking:
+            for item in self.current():
+                if item.get("stopped") or item["stage"] == "done":
+                    continue
+                try:
+                    self._advance(item)
+                except ProjectError as e:
+                    self._end(item, str(e))
+                except Exception as e:  # noqa: BLE001 - one optimization's trouble must not stop the others, or repeat every 2 s
+                    traceback.print_exc()
+                    self._end(item, f"stopped on something unexpected ({type(e).__name__}: {e})")
+
+    def _end(self, item: dict, error: str) -> None:
+        with self.lock:
+            item["stage"], item["error"] = "done", error
+            self.save()
 
     def _advance(self, item: dict) -> None:
         plate = item["plate"]
@@ -459,7 +568,7 @@ class Optimizations:
             if not base or base.get("status") in ("queued", "slicing", "analysing"):
                 return
             if base.get("status") != "done":
-                raise ProjectError("the plate's current settings couldn't be sliced")
+                raise ProjectError(designer.not_sliced(self.app, plate)[0])
             cat = search.catalog_for(self.app.project, plate)
             knobs, skipped = choose_knobs(cat, base["metrics"], item["weights"],
                                           set(item["allowed"]) if item.get("allowed") is not None else None,
@@ -549,7 +658,9 @@ class Optimizations:
         data = self._data(item)
         base_goals = data["base_goals"]
         limits = limits_for(item.get("limits", {}), base_goals)
-        rec = (recommend(data["points"], measurable(item["weights"], base_goals), limits) if data["points"]
+        base = data["base"]
+        rec = (recommend(data["points"], measurable(item["weights"], base_goals), limits,
+                         base["id"] if self.app.usable(base) else None, data["tolerance"]) if data["points"]
                else {"pick": None, "best_for": {}, "front": []})
         catalog = {k["key"]: k for k in search.catalog_for(self.app.project, item["plate"])}
         solo = {(e["key"], r["value"]): r for e in data["effects"] for r in e["values"] if r.get("measured")}
@@ -591,6 +702,8 @@ class Optimizations:
         if item.get("stopped") and status != "done":
             status = "stopped"
         return {**{k: v for k, v in item.items() if k not in ("current",)}, "status": status, "stages": stages,
+                # with what can't be held of the limits, where the page shows an optimization's notes
+                "notes": list(item.get("notes", [])) + limit_notes(item.get("limits", {}), base_goals),
                 "counts": data["counts"], "base_goals": base_goals, "limits_abs": {g: list(v) for g, v in limits.items()},
                 "effects": effects_out, "front": rec["front"],
                 "pick": describe(rec["pick"]) if rec["pick"] else None,
@@ -604,16 +717,26 @@ def register(app) -> None:
     store = Optimizations(app)
     app.optimizations = store
 
+    def of_this_file(oid):
+        """An optimization by id, when it is of the loaded file: an earlier version's runs would be
+        compared with this version's current settings. (None, why) otherwise."""
+        item = store.items.get(oid)
+        if item is None:
+            return None, "no such optimization"
+        if not store.loaded(item):
+            return None, "this optimization belongs to an earlier version of the file"
+        return item, ""
+
     def get_optimize(h, route, qs):
         if len(route) > 1 and route[1] == "preview":
-            weights = json.loads(qs.get("weights") or "{}") or DEFAULT_WEIGHTS
-            allowed = json.loads(qs["allowed"]) if qs.get("allowed") else None
+            weights = clean_weights(json.loads(qs.get("weights") or "{}") or DEFAULT_WEIGHTS)
+            allowed = clean_allowed(json.loads(qs["allowed"])) if qs.get("allowed") else None
             return h._json(store.preview(int(qs.get("plate", "1")), weights, allowed,
-                                         float(qs["budget_s"]) if qs.get("budget_s") else None,
-                                         json.loads(qs["limits"]) if qs.get("limits") else None))
+                                         clean_budget(qs.get("budget_s")),
+                                         clean_limits(json.loads(qs["limits"])) if qs.get("limits") else None))
         if len(route) > 1:
-            item = store.items.get(route[1])
-            return h._json(store.view(item)) if item else h._error(404, "no such optimization")
+            item, why = of_this_file(route[1])
+            return h._json(store.view(item)) if item else h._error(404, why)
         plate = int(qs["plate"]) if qs.get("plate") else None
         h._json({"optimizations": [store.view(i) for i in store.current(plate)], "goals": search.GOALS,
                  "defaults": DEFAULT_WEIGHTS})
@@ -621,6 +744,9 @@ def register(app) -> None:
     def post_optimize(h, route, qs):
         body = h._body()
         if len(route) == 3 and route[1] in store.items:
+            item, why = of_this_file(route[1])
+            if item is None:
+                return h._error(404, why)
             action = route[2]
             if action == "stop":
                 return h._json(store.stop(route[1]))

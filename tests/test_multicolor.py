@@ -13,6 +13,7 @@ from tests.fixtures import U1_SETTINGS, make_project
 P = "Snapmaker U1 (0.4 nozzle)"
 WHITE, TAN, BLACK, BROWN = (calibration.filament_id("PLA @U1", c) for c in ("#FFFFFF", "#BF9573", "#1C1A18", "#795A4D"))
 DEPTH = "mmu_segmented_region_max_width"
+INTER = "mmu_segmented_region_interlocking_depth"
 
 
 def owl_ctx(**over):
@@ -111,6 +112,54 @@ class Proven(unittest.TestCase):
         self.assertFalse(multicolor.is_proven(DEPTH, "2", owl_ctx(), r)[0])
 
 
+class ProvenPerObject(unittest.TestCase):
+    """Each color over the core it is painted on: a plate of objects with different cores."""
+
+    def ctx(self, **over):
+        # object A: white core (1) painted tan (2); object B: black core (3) painted tan (2)
+        return owl_ctx(**{**dict(objects=["2", "4"], base=None, bases=[1, 3], painted=[1, 2, 3], pairs=[[2, 1], [2, 3]],
+                                 surfaces=[2], used=[1, 2, 3], unpainted_mm2=10.0), **over})
+
+    def depth(self, surface, base, value=1.0, verdict="good"):
+        return {"kind": "color_depth", "printer": P, "surface": surface, "base": base, "value": value, "verdict": verdict}
+
+    def test_a_test_over_one_core_says_nothing_about_another(self):
+        ok, why = multicolor.is_proven(DEPTH, "1", self.ctx(), [self.depth(TAN, WHITE)])
+        self.assertFalse(ok)                                   # tan over black was never printed
+        self.assertEqual(why, "needs a test print at 1 mm of filament 2 over filament 3")
+        both = [self.depth(TAN, WHITE), self.depth(TAN, BLACK)]
+        self.assertEqual(multicolor.is_proven(DEPTH, "1", self.ctx(), both), (True, ""))
+
+    def test_prime_volume_needs_the_cores_too(self):
+        # both objects painted all over with tan: the paint lists only tan, the cores still print
+        ctx = self.ctx(painted=[2])
+        tan_only = [{"kind": "prime_volume", "printer": P, "surface": TAN, "base": None, "value": 20.0, "verdict": "good"}]
+        self.assertFalse(multicolor.is_proven("prime_volume", "20", ctx, tan_only)[0])
+        every = tan_only + [dict(tan_only[0], surface=s) for s in (WHITE, BLACK)]
+        self.assertTrue(multicolor.is_proven("prime_volume", "20", ctx, every)[0])
+
+    def test_from_the_paint_of_a_project(self):
+        with tempfile.TemporaryDirectory() as d:
+            project = Project(make_project(Path(d) / "u1.3mf", dict(U1_SETTINGS)))   # plate 2: objects 6 and 7, both filament 1
+            rows = [{"object": "6", "base": 1, "painted": [2], "unpainted_mm2": 5.0},
+                    {"object": "7", "base": 3, "painted": [2, 1], "unpainted_mm2": 0.0}]   # a part of 7 prints in filament 3
+            paint = {"by_filament": [{"slot": 1}, {"slot": 2}, {"slot": 3}], "by_object": rows}
+            ctx = multicolor.context(project, 2, paint, None)
+            none = multicolor.context(project, 2, {"by_filament": [{"slot": 1}, {"slot": 2}, {"slot": 3}]}, None)
+        self.assertEqual(ctx["pairs"], [[1, 3], [2, 1], [2, 3]])
+        self.assertEqual((ctx["surfaces"], ctx["used"]), ([1, 2], [1, 2, 3]))
+        self.assertEqual(none["pairs"], [[2, 1], [3, 1]])      # no rows per object: every color over the one core
+
+    def test_a_painted_filament_the_project_lacks_is_never_proven_and_never_a_crash(self):
+        ctx = owl_ctx(painted=[1, 2, 3, 4, 9], pairs=[[1, 4], [9, 4]], used=[1, 4, 9], missing=[9])
+        r = [{"kind": "color_depth", "printer": P, "surface": WHITE, "base": BROWN, "value": 1.0, "verdict": "good"}]
+        ok, why = multicolor.is_proven(DEPTH, "1", ctx, r)
+        self.assertFalse(ok)
+        self.assertIn("filament 9", why)
+        self.assertFalse(multicolor.is_proven("prime_volume", "20", ctx, [])[0])
+        self.assertFalse(multicolor.is_proven(BASE_FILAMENT, "9", ctx, r, {DEPTH: "2"})[0])
+
+
 def effect(key, value, saving, proven=True, helps=True, with_=None, run=None):
     return {"key": key, "value": value, "saving": saving, "proven": proven, "helps": helps, "measured": True,
             "with": with_ or {}, "run_id": run or f"{key}-{value}",
@@ -151,6 +200,47 @@ class Choose(unittest.TestCase):
         worse = effect(BASE_FILAMENT, "1", 0.30, with_={DEPTH: "2"})
         self.assertNotIn(BASE_FILAMENT, multicolor.choose(self.EFFECTS + [worse], proven_only=True))
 
+    def test_a_core_in_play_goes_by_its_own_proof(self):
+        # the colors were tested over tan at 2 mm, never over the current brown: with tan as the
+        # core, brown is no longer under them, so nothing about brown has to be shown
+        depth2 = effect(DEPTH, "2", 0.30, proven=False)
+        core = effect(BASE_FILAMENT, "2", 0.45, proven=True, with_={DEPTH: "2"})
+        best = multicolor.choose([depth2, core], proven_only=True)
+        self.assertEqual({k: e["value"] for k, e in best.items()}, {DEPTH: "2", BASE_FILAMENT: "2"})
+        # the other side: the core itself not shown to look right
+        self.assertEqual(multicolor.choose([depth2, dict(core, proven=False)], proven_only=True), {})
+        # and a depth that was never measured alone gives nothing to compare the core with
+        self.assertEqual(multicolor.choose([core], proven_only=True), {})
+
+    def test_the_files_own_depth_is_a_probe_depth_with_nothing_to_choose(self):
+        # the file limits the depth to 2 mm already: no candidate for 2 mm, the core and interlocking
+        # are measured against the current settings themselves
+        now = {DEPTH: "2"}
+        core = effect(BASE_FILAMENT, "2", 0.20, with_={DEPTH: "2"})
+        inter = effect(INTER, "1", 0.05, with_={DEPTH: "2"})
+        self.assertEqual(set(multicolor.choose([core], False, now)), {BASE_FILAMENT})
+        self.assertEqual(set(multicolor.choose([inter], False, now)), {INTER})
+        self.assertEqual(multicolor.choose([core, inter], False, {DEPTH: "0"}), {})   # the other side: 2 mm isn't the file's
+        # another depth that saves more alone wins over the pair; one that saves less doesn't
+        self.assertEqual(set(multicolor.choose([core, effect(DEPTH, "1", 0.30)], False, now)), {DEPTH})
+        self.assertEqual(set(multicolor.choose([core, effect(DEPTH, "1", 0.10)], False, now)), {BASE_FILAMENT})
+        cands, _ = multicolor.candidates(owl_ctx(current={**owl_ctx()["current"], DEPTH: "2"}))
+        core_c = next(c for c in cands if c["key"] == BASE_FILAMENT)
+        self.assertEqual([c["key"] for c in core_c["changes"]], [BASE_FILAMENT])     # the depth is there already
+
+    def test_interlocking_has_to_beat_its_depth_alone(self):
+        depths = [effect(DEPTH, "1", 0.20), effect(DEPTH, "2", 0.30), effect(DEPTH, "3", 0.10)]
+        worse = effect(INTER, "1", 0.25, with_={DEPTH: "2"})    # better than now, but that's the depth's doing
+        self.assertEqual(set(multicolor.choose(depths + [worse], True)), {DEPTH})
+        better = effect(INTER, "1", 0.33, with_={DEPTH: "2"})
+        self.assertEqual(set(multicolor.choose(depths + [better], True)), {DEPTH, INTER})
+        # only with the depth it was measured with
+        self.assertEqual(set(multicolor.choose([effect(DEPTH, "1", 0.50)] + depths[1:] + [better], True)), {DEPTH})
+        # next to a new core its test (over the current core) doesn't count
+        core = effect(BASE_FILAMENT, "2", 0.40, with_={DEPTH: "2"})
+        self.assertEqual(set(multicolor.choose(depths + [better, core], True)), {DEPTH, BASE_FILAMENT})
+        self.assertEqual(set(multicolor.choose(depths + [better, core], False)), {DEPTH, BASE_FILAMENT, INTER})
+
     def test_combined_changes_keep_one_per_setting_and_object(self):
         best = multicolor.choose(self.EFFECTS + [effect(BASE_FILAMENT, "2", 0.5, with_={DEPTH: "2"})], proven_only=True)
         best[BASE_FILAMENT]["changes"] = [{"key": DEPTH, "value": "2", "object_id": None},
@@ -165,7 +255,50 @@ class Choose(unittest.TestCase):
         self.assertEqual(multicolor.thresholds(base), {"time_s": 2.0, "grams": 0.1})
 
 
+class TheOwl(unittest.TestCase):
+    """The numbers that have to keep holding: one object, core 4, colors 1 to 3."""
+    SAVINGS = [(DEPTH, "1", 0.55, {}), (DEPTH, "2", 0.44, {}), (DEPTH, "3", 0.35, {}), ("prime_volume", "30", 0.10, {}),
+               ("prime_volume", "20", 0.20, {}), ("prime_volume", "15", 0.26, {}),
+               (BASE_FILAMENT, "2", 0.40, {DEPTH: "2"})]      # tan as the core: less than 2 mm alone
+
+    def chosen(self, records, proven_only=True):
+        ctx = owl_ctx()
+        effects = [effect(k, v, saving, multicolor.is_proven(k, v, ctx, records, w)[0], with_=w) for k, v, saving, w in self.SAVINGS]
+        return {k: e["value"] for k, e in multicolor.choose(effects, proven_only, ctx["current"]).items()}
+
+    def test_nothing_recorded_nothing_recommended(self):
+        self.assertEqual(self.chosen([]), {})
+        self.assertEqual(self.chosen([], proven_only=False), {DEPTH: "1", "prime_volume": "15"})
+
+    def test_depth_2_and_prime_15_recorded(self):
+        r = [{"kind": "color_depth", "printer": P, "surface": s, "base": BROWN, "value": 2.0, "verdict": "good"} for s in (WHITE, TAN, BLACK)]
+        r += [{"kind": "prime_volume", "printer": P, "surface": s, "base": None, "value": 15.0, "verdict": "good"} for s in (WHITE, TAN, BLACK, BROWN)]
+        self.assertEqual(self.chosen(r), {DEPTH: "2", "prime_volume": "15"})
+        # tan as the core stays out even when the colors over tan were tested: it saves less than 2 mm alone
+        r += [{"kind": "color_depth", "printer": P, "surface": s, "base": TAN, "value": 2.0, "verdict": "good"} for s in (WHITE, BLACK, BROWN)]
+        self.assertEqual(self.chosen(r), {DEPTH: "2", "prime_volume": "15"})
+
+
 class Context(unittest.TestCase):
+    def test_values_from_the_file_are_numbers_or_the_slicers_words(self):
+        settings = dict(U1_SETTINGS, prime_volume='<img src=x onerror=alert(1)>', wipe_tower_wall_type="rib",
+                        enable_prime_tower="1", mmu_segmented_region_max_width="0.5")
+        with tempfile.TemporaryDirectory() as d:
+            project = Project(make_project(Path(d) / "u1.3mf", settings))
+            ctx = multicolor.context(project, 1, None, None)
+        self.assertIsNone(ctx["current"]["prime_volume"])       # markup doesn't travel to the page
+        self.assertEqual((ctx["current"]["wipe_tower_wall_type"], ctx["current"]["enable_prime_tower"], ctx["current"][DEPTH]),
+                         ("rib", "1", "0.5"))
+        json.dumps(ctx)
+
+    def test_print_wide_values_are_the_ones_the_slicer_slices_with(self):
+        with tempfile.TemporaryDirectory() as d:
+            project = Project(make_project(Path(d) / "u1.3mf", dict(U1_SETTINGS)))
+            project.used = lambda key: {"prime_volume": "30", "filament_minimal_purge_on_wipe_tower": ["20"] * 4}.get(
+                key, project.print_settings.get(key))            # a re-base that changes them
+            ctx = multicolor.context(project, 1, {"by_filament": [{"slot": 1}, {"slot": 2}]}, None)
+        self.assertEqual((ctx["current"]["prime_volume"], ctx["purge_floor"]), ("30", 20.0))
+
     def test_from_a_project(self):
         settings = dict(U1_SETTINGS)
         with tempfile.TemporaryDirectory() as d:

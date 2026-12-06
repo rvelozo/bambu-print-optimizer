@@ -22,7 +22,7 @@
    "want": "Cheaper"
   },
   "stiffness": {
-   "label": "Stiffness (flat-part proxy)",
+   "label": "Strength (flat-part proxy)",
    "unit": "%",
    "better": "higher",
    "source": "proxy",

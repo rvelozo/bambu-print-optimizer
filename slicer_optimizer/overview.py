@@ -22,6 +22,7 @@ from __future__ import annotations
 import re
 
 from . import presets, search, settings, slicing
+from .fmt import safe_color
 from .project3mf import Obj, Project, ProjectError
 
 TUNING_PAGES = {"Quality", "Strength", "Speed"}
@@ -237,7 +238,9 @@ def characteristics(project: Project, plate: int) -> dict:
     colours = ps.get("filament_colour") or []
     types = ps.get("filament_type") or []
     filaments = [{"slot": s + 1, "name": names[s] if s < len(names) else None,
-                  "type": types[s] if s < len(types) else None, "colour": colours[s] if s < len(colours) else None}
+                  "type": types[s] if s < len(types) else None,
+                  # a hex color or nothing: it ends up in the page's style attributes
+                  "colour": safe_color(colours[s]) if s < len(colours) else None}
                  for s in _slots_on_plate(project, objs)]
 
     def now(key):
@@ -303,7 +306,7 @@ def verdict(goals: dict, ref_goals: dict) -> dict:
 
 # ---- in the app --------------------------------------------------------------------------
 
-def _effect(app, base: dict, other: dict) -> dict:
+def _effect(base: dict, other: dict) -> dict:
     """What the file's settings do against another run of the same plate: base minus other,
     and quality as the file's against the other's (100 = the same)."""
     gb, go = base.get("goals") or {}, other.get("goals") or {}
@@ -361,7 +364,7 @@ class Overviews:
         comparison = None
         if done(base) and (done(ref) or (diff["found"] and not diff["changes"])):
             other = ref if ref is not None else base
-            effect = _effect(self.app, base, other)
+            effect = _effect(base, other)
             goals = dict(base["goals"])
             ref_goals = dict(other["goals"])
             if "quality" in effect:
@@ -376,7 +379,7 @@ class Overviews:
             run = self.app.runs.find(plate, g["changes"])
             groups.append({"key": g["key"], "name": g["name"], "run_id": run["id"] if run else None,
                            "status": _state(self.app, run), "error": (run or {}).get("error"),
-                           "effect": _effect(self.app, base, run) if done(base) and done(run) else None})
+                           "effect": _effect(base, run) if done(base) and done(run) else None})
         base_metrics = (base or {}).get("metrics") or {}
         return {"plate": plate, "characteristics": characteristics(project, plate), "reference": diff["reference"],
                 "found": diff["found"], "process": diff["process"], "rows": diff["rows"],

@@ -102,6 +102,47 @@ class PlannerTest(unittest.TestCase):
         self.assertEqual(len(blob) % 4, 0)
 
 
+class TotalPrecisionTest(unittest.TestCase):
+    """Bambu Studio's total was a single-precision sum up to 02.08 (TimeMachine::time, a float) and
+    is a double from 02.09 on; the sums per feature stayed single precision. bambu_total_s follows
+    the version in the G-code's header."""
+
+    # 100,000 s of dwell, then 4,000 moves of 5 ms: next to that total a float steps by 7.8 ms,
+    # so each move is rounded up to a whole step and the single-precision sum runs 12 s ahead
+    BODY = "M83\nG1 X10 F6000\nG1 X20\nG1 X30\nM400 S100000\nG1 X40\nG1 X50\n" + "G1 X50.1\nG1 X50\n" * 2000
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def analyze(self, version):
+        head = HEADER if version is None else HEADER.replace(
+            "; HEADER_BLOCK_START\n", f"; HEADER_BLOCK_START\n; BambuStudio {version}\n")
+        p = Path(self.tmp.name) / "t.gcode"
+        p.write_text(head + self.BODY)
+        return gcode.analyze(p)
+
+    def test_single_precision_up_to_02_08(self):
+        for version in ("02.08.02.61", "02.08.04.57", None, "not a version"):
+            a = self.analyze(version)
+            self.assertGreater(abs(a.bambu_total_s - a.total_s), 5, version)
+
+    def test_double_from_02_09_on(self):
+        for version in ("02.09.02.62", "02.10.00.01", "03.00.00.00"):
+            a = self.analyze(version)
+            self.assertEqual(a.slicer_version[:2], tuple(int(x) for x in version.split(".")[:2]))
+            # each block's time is still a float before it is added (TimeBlock::time())
+            self.assertAlmostEqual(a.bambu_total_s, a.total_s, delta=0.01, msg=version)
+
+    def test_the_sums_per_feature_stay_single_precision(self):
+        old, new = self.analyze("02.08.02.61"), self.analyze("02.09.02.62")
+        self.assertEqual(old.time_by_feature(bambu=True), new.time_by_feature(bambu=True))
+        self.assertGreater(abs(new.time_by_feature(bambu=True)["Undefined"] - new.time_by_feature()["Undefined"]), 5)
+        self.assertEqual(old.total_s, new.total_s)
+
+
 class ArcTest(unittest.TestCase):
     """G2/G3 extrusion (arc fitting, on in Bambu's default process) recorded as chords of each arc."""
 

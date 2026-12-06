@@ -9,6 +9,12 @@ as "Undefined" outside custom G-code, dwells added to the next queued block,
 G29 compensation inside M622 J1, filament load time as "Flush"). The tests
 compare its totals with result.json from the real CLI.
 
+Bambu Studio adds each block's time up as a single-precision float. Up to 02.08
+its total was a single-precision sum too (TimeMachine::time, a float); from
+02.09 on the total is a double, while the time per feature and per move type
+stayed single precision. Analysis.bambu_total_s follows the version named in the
+G-code's header ("; BambuStudio 02.09.02.62").
+
 G-code from Snapmaker Orca (an OrcaSlicer fork) is read the way its own
 estimator reads it (GCodeProcessor.cpp, Snapmaker/OrcaSlicer tag v2.4.2): its
 comment tags (;TYPE:, ;LAYER_CHANGE, ;Z:, ;HEIGHT:, ;WIDTH:), its settings block
@@ -39,6 +45,8 @@ REFRESH = 4 * QUEUE    # TimeProcessor::Planner::refresh_threshold
 MIN_PREV_FEED = 1e-4   # PREVIOUS_FEEDRATE_THRESHOLD
 ARC_CHORD_MM = 0.005   # an extruding G2/G3 is recorded as chords that stay this close to the arc
 
+DOUBLE_TOTAL_FROM = (2, 9)  # the Bambu Studio version whose total became a double (it was a float before)
+
 # Move types (EMoveType subset).
 EXTRUDE, TRAVEL, WIPE, RETRACT, UNRETRACT, TOOLCHANGE = range(6)
 MOVE_NAMES = ["extrude", "travel", "wipe", "retract", "unretract", "tool change"]
@@ -61,6 +69,14 @@ ORCA_TOTALS = {
     "total layers count": "layers",
     "estimated printing time (normal mode)": "time",
 }
+
+
+def _version(text: str) -> tuple[int, ...] | None:
+    """"02.09.02.62" as (2, 9, 2, 62); None when it isn't a version."""
+    parts = text.strip().split(".")
+    if len(parts) < 2 or not all(p.isdigit() for p in parts):
+        return None
+    return tuple(int(p) for p in parts)
 
 
 def _duration(text: str) -> float | None:
@@ -215,6 +231,7 @@ class Analysis:
         self.config: dict[str, str] = {}
         self.header: dict[str, float | str] = {}
         self.producer = "bambu"         # whose estimator was followed: "bambu" or "orca"
+        self.slicer_version: tuple[int, ...] | None = None  # Bambu Studio's, from the header ("; BambuStudio 02.09.02.62")
         self.features: list[str] = []   # raw FEATURE / TYPE tags, ids used by segments
         self.roles: list[str] = []      # time roles as the slicer names them
         self.layers: list[dict] = [{"z": 0.0, "h": 0.0}]  # index 0 = before the first layer change
@@ -235,9 +252,11 @@ class Analysis:
         self.seam_layer = array("H")
         # bookkeeping, as GCodeProcessor::TimeMachine keeps it
         self.total_s = 0.0
-        # The same sums in single precision, as Bambu Studio adds them up. Block times
-        # below a float's resolution are partly lost: 6 s of a 3.5 h plate of short arc
-        # segments, 26 s of the v7 panel's outer walls.
+        # The same sums as the slicer adds them up: every block's time as a single-precision
+        # float, into single-precision sums per feature and per move type. Block times below
+        # a float's resolution are partly lost there: 26 s of the v7 panel's outer walls. The
+        # total was such a sum too up to Bambu Studio 02.08 (6 s lost on a 3.5 h plate of short
+        # arc segments); from 02.09 on it is a double and loses nothing.
         self.bambu_total_s = 0.0
         self.bambu_roles_time: dict[int, float] = {}
         self.bambu_moves_time: dict[int, float] = {}
@@ -386,6 +405,7 @@ def analyze(path: str | Path) -> Analysis:
     role = undefined
     prepare = False
     wiping = False
+    double_total = False             # the slicer's total is a double (Bambu Studio from 02.09 on)
     layer_id = 0
     g1_line_id = 0
     measure_g29 = False
@@ -496,7 +516,7 @@ def analyze(path: str | Path) -> Analysis:
                     idx += 1
             res.total_s += t
             t32 = _f32(t)
-            res.bambu_total_s = _f32(res.bambu_total_s + t32)
+            res.bambu_total_s = res.bambu_total_s + t32 if double_total else _f32(res.bambu_total_s + t32)
             res.bambu_roles_time[b.role] = _f32(res.bambu_roles_time.get(b.role, 0.0) + t32)
             if not (b.prepare and b.mtype == TRAVEL):
                 moves_time[b.mtype] = moves_time.get(b.mtype, 0.0) + t
@@ -904,6 +924,9 @@ def analyze(path: str | Path) -> Analysis:
                     res.header["filament_g_each"] = each
                 elif s.startswith("filament:") and "filament" not in res.header:
                     res.header["filament"] = s.split(":", 1)[1].strip()
+                elif s.startswith("BambuStudio ") and res.slicer_version is None:
+                    res.slicer_version = _version(s.split()[1])
+                    double_total = not orca and res.slicer_version is not None and res.slicer_version >= DOUBLE_TOTAL_FROM
             if s.startswith("FEATURE:"):
                 name = s[8:].strip()
                 new_feat = res._id(res.features, name)

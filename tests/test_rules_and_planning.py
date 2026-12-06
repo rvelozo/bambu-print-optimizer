@@ -8,7 +8,7 @@ from slicer_optimizer.project3mf import Change, Project, ProjectError
 from slicer_optimizer.rules import Rules, check_settings, check_slice, load_rules
 from slicer_optimizer.trial import plan_changes
 
-from .fixtures import make_project
+from .fixtures import PRINT_SETTINGS, U1_SETTINGS, make_project
 from .test_project3mf import StubPresets
 
 
@@ -57,6 +57,84 @@ class RulesTest(unittest.TestCase):
         (Path(self.tmp.name) / "bad.json").write_text(json.dumps({"requir": {}}))
         with self.assertRaises(ValueError):
             load_rules(self.path, Path(self.tmp.name) / "bad.json")
+
+    def test_a_rules_file_of_another_shape_is_refused_in_words(self):
+        # these ended in a traceback (AttributeError: 'list' object has no attribute 'get')
+        f = Path(self.tmp.name) / "r.json"
+        for text, says in (("[]", "must be a JSON object"), ('{"require": ["enable_support"]}', '"require" must be'),
+                           ('{"require": {"enable_support": {"is": 0}}}', '"require" must be'),
+                           ('{"forbid_features": "Support"}', '"forbid_features" must be'),
+                           ('{"forbid_features": [1]}', '"forbid_features" must be'), ("{nope", "not valid JSON")):
+            f.write_text(text)
+            with self.assertRaisesRegex(ValueError, says, msg=text) as c:
+                load_rules(self.path, f)
+            self.assertIn("r.json", str(c.exception))
+
+    def test_true_and_false_mean_1_and_0(self):
+        # str(False) is "False": {"enable_support": false} failed a project that has it off
+        f = Path(self.tmp.name) / "r.json"
+        f.write_text(json.dumps({"require": {"enable_support": False, "top_shell_layers": 5}}))
+        rules = load_rules(self.path, f)
+        self.assertEqual(rules.require, {"enable_support": "0", "top_shell_layers": "5"})
+        self.assertEqual([x for x in check_settings(Project(self.path, presets=StubPresets()), rules) if x.level == "error"], [])
+
+    def variants_project(self, **settings):
+        """A P2S project as Bambu Studio saves it: one value per nozzle variant, the standard nozzle installed."""
+        p = make_project(Path(self.tmp.name) / "variants.3mf", {
+            **PRINT_SETTINGS, "print_extruder_variant": ["Direct Drive Standard", "Direct Drive High Flow", "Direct Drive E3D High Flow"],
+            "extruder_type": ["Direct Drive"], "nozzle_volume_type": ["Standard"], **settings})
+        return Project(p, presets=StubPresets())
+
+    def errors(self, project, require):
+        return [x.message for x in check_settings(project, Rules(require)) if x.level == "error"]
+
+    def test_the_installed_variants_value_is_the_one_that_counts(self):
+        # Bambu's own 0.20mm Standard @BBL P2S: outer wall 200 on the standard nozzle, 500 on the
+        # high-flow ones. The rule "200" failed on the raw list ['200', '500', '500'].
+        pr = self.variants_project(outer_wall_speed=["200", "500", "500"])
+        self.assertEqual(pr.active(pr.print_settings["outer_wall_speed"]), "200")
+        self.assertEqual(self.errors(pr, {"outer_wall_speed": "200"}), [])
+        self.assertEqual(self.errors(pr, {"outer_wall_speed": "500"}), ["outer_wall_speed = 200 (rule: 500)"])
+        high_flow = self.variants_project(outer_wall_speed=["200", "500", "500"], nozzle_volume_type=["High Flow"])
+        self.assertEqual(self.errors(high_flow, {"outer_wall_speed": "500"}), [])
+
+    def test_a_filament_setting_is_checked_for_every_slot(self):
+        pr = self.variants_project()  # filament_max_volumetric_speed 16, 12: one per slot
+        self.assertEqual(self.errors(pr, {"filament_max_volumetric_speed": "16"}),
+                         ["filament_max_volumetric_speed = 16, 12 (rule: 16)"])
+        # one per slot and variant: the installed variant's value of each slot
+        per_variant = self.variants_project(filament_max_volumetric_speed=["16", "30", "30", "16", "40", "40"])
+        self.assertEqual(self.errors(per_variant, {"filament_max_volumetric_speed": "16"}), [])
+        # two filaments on a printer with two variants (a U1): still one per slot, not one per variant
+        u1 = Project(make_project(Path(self.tmp.name) / "u1.3mf", {
+            **U1_SETTINGS, "filament_settings_id": ["PLA A", "PLA B"], "filament_max_volumetric_speed": ["15", "21"]}),
+            presets=StubPresets())
+        self.assertEqual(self.errors(u1, {"filament_max_volumetric_speed": "15"}),
+                         ["filament_max_volumetric_speed = 15, 21 (rule: 15)"])
+
+    def test_an_objects_own_value_for_the_installed_variant(self):
+        pr = self.project_with([Change("small_perimeter_speed", "80%", "7")])  # written as 80%,nil,nil
+        pr = Project(pr.path, presets=StubPresets())
+        self.assertEqual(len(self.errors(pr, {"small_perimeter_speed": "50%"})), 2)  # object 7, and the lid's part
+        self.assertEqual(self.errors(pr, {"small_perimeter_speed": "80%"}), ["small_perimeter_speed = 50% (rule: 80%)"])
+        # the lid's part says 80%,nil,nil: 80% on the standard nozzle, nothing of its own on the others
+        standard = self.variants_project()
+        self.assertEqual(len(self.errors(standard, {"small_perimeter_speed": "50%"})), 1)
+        high_flow = self.variants_project(nozzle_volume_type=["High Flow"])
+        self.assertEqual(self.errors(high_flow, {"small_perimeter_speed": "50%"}), [])
+
+    def test_features_the_slicer_didnt_report(self):
+        # Snapmaker Orca reports no time per feature. With nothing to look in, "no Support" passed
+        # for every slice, and `check --slice` said "no supports".
+        r = Rules(forbid_features=["Support"])
+        orca = result({})
+        cant = check_slice(orca, r)
+        self.assertEqual([(x.level, "can't be checked" in x.message) for x in cant], [("error", True)])
+        found = check_slice(orca, r, {"Outer wall": 10.0, "Support": 41.5, "Support interface": 3.2})
+        self.assertEqual(len(found), 1)
+        self.assertIn("Support 42 s", found[0].message)
+        self.assertEqual(check_slice(orca, r, {"Outer wall": 10.0}), [])
+        self.assertEqual(check_slice(orca, Rules()), [])  # nothing forbidden: nothing to check
 
 
 class PlanningTest(unittest.TestCase):

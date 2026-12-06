@@ -26,6 +26,20 @@ class NoiseTest(unittest.TestCase):
         self.assertFalse(exact.same_as(res(8672, **{"Bridge": 11})))
         self.assertTrue(exact.same_as(res(8671.2, **{"Bridge": 10.1})))
 
+    def test_weight_noise_of_repeat_slices(self):
+        # Snapmaker Orca's own repeats of a painted owl: 441.70 to 442.02 g, 1d 4h 45m 7s to 41s
+        from slicer_optimizer import slicing
+        sample = lambda t, g: {"total_s": t, "grams": g, "feature_s": {}, "wall_s": 1}
+        m = {"total_s": 103507.0, "model_s": 103507.0, "grams": 441.70, "feature_s": {}}
+        base = slicing._from_measured(m, 1, "s", 1.0, True, None, [sample(103507.0, 441.70), sample(103541.0, 442.02)])
+        self.assertAlmostEqual(base.noise_g, 0.32)
+        self.assertAlmostEqual(base.tolerance_g, 0.96)
+        again = SliceResult(1, 103520.0, 103520.0, 442.02, {}, [], "s", 1.0)
+        self.assertTrue(again.same_as(base))                                   # it counted as a change
+        self.assertFalse(SliceResult(1, 103520.0, 103520.0, 443.5, {}, [], "s", 1.0).same_as(base))
+        self.assertEqual(res(8671).tolerance_g, 0.005)                         # Bambu Studio: as before
+        self.assertEqual(res(8671, noise=0, samples=2).tolerance_g, 0.005)
+
 
 if __name__ == "__main__":
     unittest.main()

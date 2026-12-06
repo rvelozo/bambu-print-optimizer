@@ -2,7 +2,7 @@
 
 When a trial changes nothing, it finds out why with more slices: another
 setting blocking it (top_shell_thickness sets a minimum that top_shell_layers
-can't go below), a per-object value that Bambu Studio ignores (the same value
+can't go below), a per-object value that the slicer ignores (the same value
 print-wide does change the plate), or no effect on this plate at all.
 """
 
@@ -15,7 +15,7 @@ from pathlib import Path
 
 from . import slicing
 from .slicing import SliceResult
-from .project3mf import Change, Project, ProjectError, write_bytes_atomic
+from .project3mf import Change, Project, ProjectError, refuse_source, write_bytes_atomic
 
 
 # Settings that can block a change, the value that lifts the block, and why.
@@ -82,19 +82,29 @@ def plan_changes(project: Project, plate: int, sets: list[tuple[str, str | None]
         for key, value in sets:
             if value is None:
                 raise ProjectError(f"cannot remove the print-wide value of {key}")
-            before = project.print_settings.get(key)
+            if not project.has_key(key):
+                # a setting the file doesn't have can't be set print-wide; it used to read "already in effect"
+                raise ProjectError(f"{key} is not a setting of this project: it can't be set print-wide "
+                                   "(per object, --allow-unknown writes it as given)")
+            before = project.used(key)   # what the slicer slices with: the file's value, or the re-based one
             planned.append(PlannedChange(Change(key, value, None), "print-wide",
                                          _describe(project, key, before, "print-wide"),
-                                         noop=all(v == value for v in _norm(project.active(before)))))
+                                         noop=all(v == value for v in _norm(project.active(before, key)))))
         return planned
 
     if object_refs:
         targets = []
+        on_plate = set(project.plate(plate).object_ids)
         for ref in object_refs:
             found = project.find_objects(ref)
             if not found:
                 raise ProjectError(f"no object with id or name {ref!r}")
-            targets += [o for o in found if o not in targets]
+            here = [o for o in found if o.id in on_plate]
+            if not here:
+                # changing it could never show on this plate, and the diagnosis blamed the slicer for it
+                where = ", ".join(f"{o.label} is on plate {project.plate_of(o.id) or '?'}" for o in found)
+                raise ProjectError(f"{ref!r} is not on plate {plate} ({where})")
+            targets += [o for o in here if o not in targets]
     else:
         targets = project.objects_on_plate(plate)
     for o in targets:
@@ -103,7 +113,7 @@ def plan_changes(project: Project, plate: int, sets: list[tuple[str, str | None]
             if value is None:
                 noop = key not in o.overrides
             else:
-                noop = source != "part" and cur is not None and all(v == value for v in _norm(project.active(cur)))
+                noop = source != "part" and cur is not None and all(v == value for v in _norm(project.active(cur, key)))
             note = ""
             if source == "part":
                 note = " (a part-level value overrides the object; this change may not apply)"
@@ -136,9 +146,11 @@ def run_trial(project: Project, plate: int, planned: list[PlannedChange], use_ca
             if partner not in keys and current is not None and _norm(current) != [free]:
                 lifts.append(Change(partner, free, c.object_id))
                 reasons.append(f"{partner} = {current} ({why})")
+    check = None
     if lifts:
         lifted = changes + list(dict.fromkeys(lifts))
-        check = slicing.slice_bytes(project.build(lifted), plate, use_cache=use_cache)
+        check = _checked(project, lifted, plate, use_cache)
+    if check is not None:
         if not check.same_as(base):
             trial.unblocked, trial.unblocked_by = check, list(dict.fromkeys(lifts))
             trial.diagnosis = ("blocked by " + "; ".join(dict.fromkeys(reasons)) + ". Changing "
@@ -146,12 +158,14 @@ def run_trial(project: Project, plate: int, planned: list[PlannedChange], use_ca
             return trial
 
     # 2. Ignored per object? Try the same values print-wide.
-    per_object = [c for c in changes if c.object_id is not None and c.value is not None]
+    # (only settings the project has print-wide: one written per object with --allow-unknown has no
+    # print-wide value to try, and the check ended the trial with "unknown setting")
+    per_object = [c for c in changes if c.object_id is not None and c.value is not None and project.has_key(c.key)]
     if per_object:
         pw = list(dict.fromkeys(Change(c.key, c.value, None) for c in per_object))
-        trial.print_wide_check = slicing.slice_bytes(project.build(pw), plate, use_cache=use_cache)
-        if not trial.print_wide_check.same_as(base):
-            trial.diagnosis = ("ignored per object: Bambu Studio did not apply this per-object value, "
+        trial.print_wide_check = _checked(project, pw, plate, use_cache)
+        if trial.print_wide_check is not None and not trial.print_wide_check.same_as(base):
+            trial.diagnosis = (f"ignored per object: {project.slicer.name} did not apply this per-object value, "
                                "but the same value print-wide does change this plate (shown below). "
                                "Print-wide affects every plate.")
             return trial
@@ -161,13 +175,23 @@ def run_trial(project: Project, plate: int, planned: list[PlannedChange], use_ca
     return trial
 
 
+def _checked(project: Project, changes: list[Change], plate: int, use_cache: bool) -> SliceResult | None:
+    """A slice that helps explain a change with no effect; None when the project can't be built that
+    way (a printer setting of a re-based project can't be set print-wide): the explanation then
+    does without it, the trial doesn't fail."""
+    try:
+        data = project.build(changes)
+    except ProjectError:
+        return None
+    return slicing.slice_bytes(data, plate, use_cache=use_cache)
+
+
 def save_variant(project: Project, trial: Trial, dest: Path, overwrite: bool = False) -> tuple[Path, Path]:
     """Write exactly the bytes that were sliced, plus a provenance file next to them."""
     if trial.variant_bytes is None or trial.variant is None:
         raise ProjectError("nothing to save: the trial made no changes")
     dest = Path(dest)
-    if dest.exists() and dest.resolve() == project.path.resolve():
-        raise ProjectError("refusing to overwrite the source project; pick another file name")
+    refuse_source(dest, project.path)
     if dest.exists() and not overwrite:
         raise ProjectError(f"{dest} already exists (use --overwrite)")
     write_bytes_atomic(dest, trial.variant_bytes)

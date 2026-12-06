@@ -143,7 +143,7 @@ def picker(project: Project, plate: int) -> dict:
                     "now": search.current_value(project, plate, key, "object") if objs else
                     search.current_value(project, plate, key, "print-wide"),
                     "source": sources.pop() if len(sources) == 1 else "varies",
-                    "default": search._norm(project.active(project.presets.process_default(key))),
+                    "default": search._norm(project.active(project.presets.process_default(key), key)),
                 })
             if rows:
                 groups.append({"title": group["title"], "settings": rows})

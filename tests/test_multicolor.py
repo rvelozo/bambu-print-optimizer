@@ -285,6 +285,7 @@ class Context(unittest.TestCase):
                         enable_prime_tower="1", mmu_segmented_region_max_width="0.5")
         with tempfile.TemporaryDirectory() as d:
             project = Project(make_project(Path(d) / "u1.3mf", settings))
+            project.used = project.print_settings.get            # the file's own values, as when it lists them as changes
             ctx = multicolor.context(project, 1, None, None)
         self.assertIsNone(ctx["current"]["prime_volume"])       # markup doesn't travel to the page
         self.assertEqual((ctx["current"]["wipe_tower_wall_type"], ctx["current"]["enable_prime_tower"], ctx["current"][DEPTH]),

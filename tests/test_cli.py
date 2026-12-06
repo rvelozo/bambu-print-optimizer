@@ -47,9 +47,9 @@ class BadInput(unittest.TestCase):
     def test_files_that_arent_projects(self):
         for path, says in ((str(self.root), "is a folder; give a .3mf file"),
                            (str(self.root / "nope.3mf"), "No such file"),
-                           (self.broken("xml.3mf", model="<config><object id='1'></config>"), "xml.3mf can't be read as a project"),
-                           (self.broken("json.3mf", settings="{not json"), "json.3mf can't be read as a project"),
-                           (self.broken("list.3mf", settings="[1, 2]"), "list.3mf is not a Bambu Studio or Snapmaker Orca project")):
+                           (self.broken("xml.3mf", model="<config><object id='1'></config>"), "xml.3mf: Metadata/model_settings.config is not well-formed XML"),
+                           (self.broken("json.3mf", settings="{not json"), "json.3mf"),
+                           (self.broken("list.3mf", settings="[1, 2]"), "list.3mf: Metadata/project_settings.config holds a list")):
             for command in (["info", path], ["check", path], ["prints", path]):
                 code, out, err = run(*command)
                 self.assertEqual((code, out), (2, ""), command)

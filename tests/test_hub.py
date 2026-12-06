@@ -436,7 +436,7 @@ class HubTest(unittest.TestCase):
     def test_a_file_with_broken_content_is_refused_in_words(self):
         bad = self.file.with_name("broken model.3mf")
         bad.write_bytes(project_bytes(model=b"<config><object id='1'></config>"))
-        with self.assertRaisesRegex(ProjectError, "broken model.3mf can't be read as a project"):
+        with self.assertRaisesRegex(ProjectError, "broken model.3mf: Metadata/model_settings.config is not well-formed XML"):
             self.hub.open(bad)
         self.assertEqual(self.hub.apps, {})
 

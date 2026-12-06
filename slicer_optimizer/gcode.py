@@ -15,6 +15,10 @@ its total was a single-precision sum too (TimeMachine::time, a float); from
 stayed single precision. Analysis.bambu_total_s follows the version named in the
 G-code's header ("; BambuStudio 02.09.02.62").
 
+A line that can't be read (a tag or a command with something else where a number
+belongs, a coordinate that isn't finite) is skipped and counted in
+Analysis.unreadable; it never fails the analysis.
+
 G-code from Snapmaker Orca (an OrcaSlicer fork) is read the way its own
 estimator reads it (GCodeProcessor.cpp, Snapmaker/OrcaSlicer tag v2.4.2): its
 comment tags (;TYPE:, ;LAYER_CHANGE, ;Z:, ;HEIGHT:, ;WIDTH:), its settings block
@@ -45,11 +49,14 @@ REFRESH = 4 * QUEUE    # TimeProcessor::Planner::refresh_threshold
 MIN_PREV_FEED = 1e-4   # PREVIOUS_FEEDRATE_THRESHOLD
 ARC_CHORD_MM = 0.005   # an extruding G2/G3 is recorded as chords that stay this close to the arc
 
+MAX_ARC_CHORDS = 10_000  # chords recorded for one arc: a circle on the plate needs a few hundred
+MAX_FEATURE_NAME = 60    # characters of a feature name that are kept
+MAX_FEATURES = 256       # names a segment's one-byte feature id can tell apart
+OTHER_FEATURE = "Other"  # every feature name past that many
 DOUBLE_TOTAL_FROM = (2, 9)  # the Bambu Studio version whose total became a double (it was a float before)
 
 # Move types (EMoveType subset).
 EXTRUDE, TRAVEL, WIPE, RETRACT, UNRETRACT, TOOLCHANGE = range(6)
-MOVE_NAMES = ["extrude", "travel", "wipe", "retract", "unretract", "tool change"]
 
 # Feature tags Bambu books under another role name (GCodeProcessor::set_extrusion_role).
 ROLE_ALIASES = {"Floating vertical shell": "Internal solid infill"}
@@ -71,12 +78,27 @@ ORCA_TOTALS = {
 }
 
 
+def _number(text: str) -> float | None:
+    """A tag's value as a finite number, or None when it's anything else."""
+    try:
+        v = float(text)
+    except ValueError:
+        return None
+    return v if math.isfinite(v) else None
+
+
 def _version(text: str) -> tuple[int, ...] | None:
     """"02.09.02.62" as (2, 9, 2, 62); None when it isn't a version."""
     parts = text.strip().split(".")
     if len(parts) < 2 or not all(p.isdigit() for p in parts):
         return None
     return tuple(int(p) for p in parts)
+
+
+def _plain_name(text: str) -> str:
+    """A feature name as plain text of a sane length. The G-code can come from anywhere, and the
+    names go into every analysis and onto the page: one long or binary line stays a short label."""
+    return "".join(c for c in text if c.isprintable()).strip()[:MAX_FEATURE_NAME].strip()
 
 
 def _duration(text: str) -> float | None:
@@ -232,6 +254,7 @@ class Analysis:
         self.header: dict[str, float | str] = {}
         self.producer = "bambu"         # whose estimator was followed: "bambu" or "orca"
         self.slicer_version: tuple[int, ...] | None = None  # Bambu Studio's, from the header ("; BambuStudio 02.09.02.62")
+        self.unreadable = 0             # lines skipped because a number in them couldn't be read
         self.features: list[str] = []   # raw FEATURE / TYPE tags, ids used by segments
         self.roles: list[str] = []      # time roles as the slicer names them
         self.layers: list[dict] = [{"z": 0.0, "h": 0.0}]  # index 0 = before the first layer change
@@ -266,6 +289,9 @@ class Analysis:
         self.layer_time: dict[int, float] = {}   # by layer index (0 = start G-code)
         self.layer_role_time: dict[tuple[int, int], float] = {}
         self.extruded_mm = 0.0  # filament fed by extrusion moves (what the header totals)
+        # Plastic purged between colors (an AMS flush), mm³ by the tool it went through. It is fed
+        # with the nozzle parked, so it is no toolpath; the slicer counts it in each filament's total.
+        self.flush_mm3: dict[int, float] = {}
 
     def _id(self, table: list[str], name: str) -> int:
         try:
@@ -273,6 +299,18 @@ class Analysis:
         except ValueError:
             table.append(name)
             return len(table) - 1
+
+    def feature_id(self, name: str) -> int:
+        """The id segments carry for this feature name. It is one byte: once the table is full,
+        every further name is OTHER_FEATURE (the slicers have about twenty)."""
+        try:
+            return self.features.index(name)
+        except ValueError:
+            pass
+        if len(self.features) >= MAX_FEATURES - 1 and name != OTHER_FEATURE:
+            return self.feature_id(OTHER_FEATURE)
+        self.features.append(name)
+        return len(self.features) - 1
 
     def time_by_feature(self, bambu: bool = False) -> dict[str, float]:
         """Seconds per feature, keyed like result.json (roles plus "Travel").
@@ -292,10 +330,13 @@ class Analysis:
         Bridge and ironing lines are left out: Bambu tags a thick bridge with its
         line's height (0.4 mm in a 0.2 mm layer) and ironing with its own thin one
         (0.0075 mm), which covers the whole top surface and would win the vote.
+        Snapmaker Orca does the same with the "Internal Bridge" lines of the first
+        solid layer over sparse infill (";HEIGHT:0.4" in a 0.2 mm layer).
         The tag a layer ends on can be either, so layers[i]["h"] is not always the
         layer's thickness. A layer with nothing else printed gets its Z step.
         """
-        skip = {i for i, name in enumerate(self.features) if name in ("Bridge", "Ironing", "Support ironing")}
+        skip = {i for i, name in enumerate(self.features)
+                if name in ("Bridge", "Internal Bridge", "Ironing", "Support ironing")}
         votes: list[dict[float, float]] = [{} for _ in self.layers]
         for i, layer in enumerate(self.layer):
             if self.feat[i] in skip:
@@ -401,10 +442,11 @@ def analyze(path: str | Path) -> Analysis:
     feedrate = 0.0                   # m_feedrate, mm/s
     rel_xyz = False                  # G91
     rel_e = False                    # M83
-    feat = res._id(res.features, "Undefined")
+    feat = res.feature_id("Undefined")
     role = undefined
     prepare = False
     wiping = False
+    flushing = False                 # between FLUSH_START / VFLUSH_START and its END tag
     double_total = False             # the slicer's total is a double (Bambu Studio from 02.09 on)
     layer_id = 0
     g1_line_id = 0
@@ -417,7 +459,7 @@ def analyze(path: str | Path) -> Analysis:
     width = height = 0.0
     config_done = False
     seam_pending = True
-    outer_wall = res._id(res.features, "Outer wall")
+    outer_wall = res.feature_id("Outer wall")
     if orca:
         # Orca writes its settings and totals after the moves; its estimator applies the settings first
         tail_cfg, totals = read_tail(path)
@@ -427,7 +469,7 @@ def analyze(path: str | Path) -> Analysis:
         config_done = True
 
     # TimeMachine::State curr / prev
-    c_feed = c_safe = 0.0
+    c_safe = 0.0
     c_axis = [0.0] * 4
     p_feed = p_safe = 0.0
     p_exit = (0.0, 0.0, 0.0)
@@ -609,9 +651,12 @@ def analyze(path: str | Path) -> Analysis:
 
     def g1(ex: float, ey: float, ez: float, ee: float, seg_kind: bool) -> None:
         """process_G1 from the start position to (ex, ey, ez, ee)."""
-        nonlocal sx, sy, sz, se, c_feed, c_safe, p_feed, p_safe, p_exit, seam_pending
+        nonlocal sx, sy, sz, se, c_safe, p_feed, p_safe, p_exit, seam_pending
         dx, dy, dz, de = ex - sx, ey - sy, ez - sz, ee - se
         if dx == 0 and dy == 0 and dz == 0 and de == 0:
+            return
+        if not (dx * dx + dy * dy + dz * dz + de * de < math.inf):
+            res.unreadable += 1  # "nan", "inf" or a number too large to square: no move a printer makes
             return
         if wiping:
             mtype = WIPE
@@ -628,6 +673,8 @@ def analyze(path: str | Path) -> Analysis:
         e_only = sq == 0
         dist = math.sqrt(sq) if not e_only else abs(de)
         inv = 1.0 / dist
+        if flushing and e_only and de > 0:
+            res.flush_mm3[seg_tool] = res.flush_mm3.get(seg_tool, 0.0) + de * fil_area
 
         seg = -1
         if mtype == EXTRUDE and feat == outer_wall:
@@ -719,7 +766,7 @@ def analyze(path: str | Path) -> Analysis:
         b.prepare = prepare
         b.seg = seg
         _trapezoid(b, b.entry, safe)
-        c_feed, c_safe = f, safe
+        c_safe = safe
         c_axis[:] = axis
         p_feed, p_safe, p_exit = f, safe, enter
         sx, sy, sz, se = ex, ey, ez, ee
@@ -732,7 +779,10 @@ def analyze(path: str | Path) -> Analysis:
         each with the arc's feature, width, height, layer and speed and an equal share
         of its extrusion; calculate_time splits the block's time over them.
         """
-        nonlocal sx, sy, sz, se, c_feed, c_safe, p_feed, p_safe, p_exit, seam_pending
+        nonlocal sx, sy, sz, se, c_safe, p_feed, p_safe, p_exit, seam_pending
+        if not (abs(ex) + abs(ey) + abs(ez) + abs(ee) + ci * ci + cj * cj < math.inf):
+            res.unreadable += 1  # as in g1(): not a move
+            return
         cx, cy = sx + ci, sy + cj
         radius = math.hypot(sx - cx, sy - cy)
         a0 = math.atan2(sy - cy, sx - cx)
@@ -773,8 +823,11 @@ def analyze(path: str | Path) -> Analysis:
         elif not extruding:
             seam_pending = True
         if extruding:
+            # Chords that stay within ARC_CHORD_MM of the arc. A radius so large that the arc is a
+            # straight line to a float gives a step of zero (one chord then), and no line of G-code
+            # becomes more than MAX_ARC_CHORDS segments.
             step = min(math.pi / 2, 2 * math.acos(max(-1.0, 1.0 - ARC_CHORD_MM / radius)))
-            nseg = max(1, math.ceil(sweep / step))
+            nseg = min(MAX_ARC_CHORDS, max(1, math.ceil(sweep / step))) if step > 0 else 1
             seg = len(res.x0)
             vol = de * fil_area
             flow = vol * feedrate * inv
@@ -847,7 +900,7 @@ def analyze(path: str | Path) -> Analysis:
         b.prepare = prepare
         b.seg, b.nseg = seg, nseg
         _trapezoid(b, b.entry, safe)
-        c_feed, c_safe = f, safe
+        c_safe = safe
         c_axis[:] = axis
         p_feed, p_safe, p_exit = f, safe, end_dir
         sx, sy, sz, se = ex, ey, ez, ee
@@ -863,6 +916,15 @@ def analyze(path: str | Path) -> Analysis:
             ee = se
         return ex, ey, ez, ee
 
+    inf = math.inf
+
+    def num(text: str) -> float:
+        """A command's number. ValueError for anything else, "nan" and "inf" included."""
+        v = float(text)
+        if not (-inf < v < inf):
+            raise ValueError(text)
+        return v
+
     lines = open_text(path)
     for raw in lines:
         if raw[:4] == ";VG1":
@@ -870,12 +932,16 @@ def analyze(path: str | Path) -> Analysis:
             # Bambu's estimator times it like a G1 move; it never moves the nozzle.
             g1_line_id += 1
             ax = {}
-            for tok in raw[1:].split(";", 1)[0].split()[1:]:
-                k = tok[0]
-                if k in "XYZE":
-                    ax[k] = float(tok[1:])
-                elif k == "F":
-                    feedrate = float(tok[1:]) / 60.0
+            try:
+                for tok in raw[1:].split(";", 1)[0].split()[1:]:
+                    k = tok[0]
+                    if k in "XYZE":
+                        ax[k] = float(tok[1:])  # g1() refuses a coordinate that isn't finite
+                    elif k == "F":
+                        feedrate = num(tok[1:]) / 60.0
+            except ValueError:
+                res.unreadable += 1
+                continue
             g1(*target(ax), True)
             continue
         if raw[:1] == ";":
@@ -883,10 +949,12 @@ def analyze(path: str | Path) -> Analysis:
             if s in ("FLUSH_START", "VFLUSH_START"):
                 prev_role, prev_feat = role, feat
                 role = flush_role
-                feat = res._id(res.features, "Flush")
+                feat = res.feature_id("Flush")
+                flushing = True
                 continue
             if s in ("FLUSH_END", "VFLUSH_END"):
                 role, feat = prev_role, prev_feat
+                flushing = False
                 continue
             if not s:
                 continue
@@ -914,35 +982,48 @@ def analyze(path: str | Path) -> Analysis:
                     cfg[k.strip()] = val.strip()
                     continue
                 # one value per filament the plate uses ("filament: 1,6,7" says which slots)
-                if s.startswith("total filament length [mm] :"):
-                    each = [float(x) for x in s.split(":")[1].split(",")]
-                    res.header["filament_mm"] = sum(each)
-                    res.header["filament_mm_each"] = each
-                elif s.startswith("total filament weight [g] :"):
-                    each = [float(x) for x in s.split(":")[1].split(",")]
-                    res.header["filament_g"] = sum(each)
-                    res.header["filament_g_each"] = each
+                if s.startswith("total filament length [mm] :") or s.startswith("total filament weight [g] :"):
+                    each = [_number(x) for x in s.split(":")[1].split(",")]
+                    if None in each:
+                        res.unreadable += 1
+                    else:
+                        key = "filament_mm" if "length" in s else "filament_g"
+                        res.header[key] = sum(each)
+                        res.header[key + "_each"] = each
                 elif s.startswith("filament:") and "filament" not in res.header:
                     res.header["filament"] = s.split(":", 1)[1].strip()
                 elif s.startswith("BambuStudio ") and res.slicer_version is None:
                     res.slicer_version = _version(s.split()[1])
                     double_total = not orca and res.slicer_version is not None and res.slicer_version >= DOUBLE_TOTAL_FROM
             if s.startswith("FEATURE:"):
-                name = s[8:].strip()
-                new_feat = res._id(res.features, name)
+                name = _plain_name(s[8:]) or "Undefined"   # a tag with no name is no feature
+                new_feat = res.feature_id(name)
                 if new_feat != feat:
                     seam_pending = True
                 feat = new_feat
                 rname = ROLE_ALIASES.get(name, name)
                 role = res._id(res.roles, rname if rname in KNOWN_ROLES else "Undefined")
                 prepare = (rname == "Custom" and g1_line_id == 0)
+            # A width, height or Z that isn't a number leaves its tag out: the last good one stays.
             elif s.startswith("LINE_WIDTH:"):
-                width = float(s[11:])
+                v = _number(s[11:])
+                if v is None:
+                    res.unreadable += 1
+                else:
+                    width = v
             elif s.startswith("LAYER_HEIGHT:"):
-                height = float(s[13:])
-                res.layers[-1]["h"] = height
+                v = _number(s[13:])
+                if v is None:
+                    res.unreadable += 1
+                else:
+                    height = v
+                    res.layers[-1]["h"] = v
             elif s.startswith("Z_HEIGHT:"):
-                res.layers[-1]["z"] = float(s[9:])
+                v = _number(s[9:])
+                if v is None:
+                    res.unreadable += 1
+                else:
+                    res.layers[-1]["z"] = v
             elif s == "CHANGE_LAYER":
                 layer_id += 1
                 res.layers.append({"z": 0.0, "h": height})
@@ -960,30 +1041,38 @@ def analyze(path: str | Path) -> Analysis:
         if cmd == "G1" or cmd == "G0":
             g1_line_id += 1
             ax = {}
-            for tok in code[1:]:
-                k = tok[0]
-                if k in "XYZE":
-                    ax[k] = float(tok[1:])
-                elif k == "F":
-                    feedrate = float(tok[1:]) / 60.0
+            try:
+                for tok in code[1:]:
+                    k = tok[0]
+                    if k in "XYZE":
+                        ax[k] = float(tok[1:])  # g1() refuses a coordinate that isn't finite
+                    elif k == "F":
+                        feedrate = num(tok[1:]) / 60.0
+            except ValueError:
+                res.unreadable += 1
+                continue
             g1(*target(ax), True)
         elif cmd == "G2" or cmd == "G3":
             g1_line_id += 1
             ax = {}
             ci = cj = None
             p = None
-            for tok in code[1:]:
-                k = tok[0]
-                if k in "XYZE":
-                    ax[k] = float(tok[1:])
-                elif k == "I":
-                    ci = float(tok[1:])
-                elif k == "J":
-                    cj = float(tok[1:])
-                elif k == "P":
-                    p = float(tok[1:])
-                elif k == "F":
-                    feedrate = float(tok[1:]) / 60.0
+            try:
+                for tok in code[1:]:
+                    k = tok[0]
+                    if k in "XYZE":
+                        ax[k] = float(tok[1:])  # arc() refuses what isn't finite
+                    elif k == "I":
+                        ci = float(tok[1:])
+                    elif k == "J":
+                        cj = float(tok[1:])
+                    elif k == "P":
+                        p = num(tok[1:])
+                    elif k == "F":
+                        feedrate = num(tok[1:]) / 60.0
+            except ValueError:
+                res.unreadable += 1
+                continue
             ex, ey, ez, ee = target(ax)
             if ci is None and cj is None:
                 continue
@@ -1002,24 +1091,19 @@ def analyze(path: str | Path) -> Analysis:
         elif cmd == "M83":
             rel_e = True
         elif cmd == "G92":
-            for tok in code[1:]:
-                k = tok[0]
-                if k == "X":
-                    sx = float(tok[1:])
-                elif k == "Y":
-                    sy = float(tok[1:])
-                elif k == "Z":
-                    sz = float(tok[1:])
-                elif k == "E":
-                    se = float(tok[1:])
+            try:
+                vals = {tok[0]: num(tok[1:]) for tok in code[1:] if tok[0] in "XYZE"}
+            except ValueError:
+                res.unreadable += 1
+                continue
+            sx, sy, sz, se = vals.get("X", sx), vals.get("Y", sy), vals.get("Z", sz), vals.get("E", se)
         elif cmd == "M204":
             vals = {}
             for tok in code[1:]:
                 if len(tok) > 1 and tok[0] in "SPRT":
-                    try:
-                        vals[tok[0]] = float(tok[1:])
-                    except ValueError:
-                        pass
+                    v = _number(tok[1:])
+                    if v is not None:
+                        vals[tok[0]] = v
             if "S" in vals:
                 accel = min(vals["S"], max_accel) if max_accel else vals["S"]
                 travel_accel = min(vals["S"], max_travel) if max_travel else vals["S"]
@@ -1034,15 +1118,20 @@ def analyze(path: str | Path) -> Analysis:
                     travel_accel = min(vals["T"], max_travel) if max_travel else vals["T"]
         elif cmd == "M201" or cmd == "M203":
             dest = max_a if cmd == "M201" else max_v
-            for tok in code[1:]:
-                if len(tok) > 1 and tok[0] in "XYZE":
-                    dest["XYZE".index(tok[0])] = float(tok[1:])
+            try:
+                vals = {tok[0]: num(tok[1:]) for tok in code[1:] if len(tok) > 1 and tok[0] in "XYZE"}
+            except ValueError:
+                res.unreadable += 1
+                continue
+            for k, v in vals.items():
+                dest["XYZE".index(k)] = v
         elif cmd == "M205":
-            for tok in code[1:]:
-                k = tok[0]
-                if len(tok) < 2:
-                    continue
-                v = float(tok[1:])
+            try:
+                vals = [(tok[0], num(tok[1:])) for tok in code[1:] if len(tok) > 1]
+            except ValueError:
+                res.unreadable += 1
+                continue
+            for k, v in vals:
                 if k == "X":
                     jerk[0] = jerk[1] = v
                 elif k == "Y":
@@ -1058,30 +1147,40 @@ def analyze(path: str | Path) -> Analysis:
         elif cmd == "G4" or cmd == "M400":
             secs = 0.0
             found = False
-            for tok in code[1:]:
-                if len(tok) > 1 and tok[0] in "SP":
-                    found = True
-                    secs += float(tok[1:]) * (0.001 if tok[0] == "P" else 1.0)
+            try:
+                for tok in code[1:]:
+                    if len(tok) > 1 and tok[0] in "SP":
+                        secs += num(tok[1:]) * (0.001 if tok[0] == "P" else 1.0)
+                        found = True
+            except ValueError:
+                res.unreadable += 1
+                continue
             if found:
                 calculate_time(0, secs, None)
         elif cmd == "G29":
             if measure_g29:
                 calculate_time(0, prepare_comp, None)
         elif cmd == "M622":
-            for tok in code[1:]:
-                if tok[0] == "J" and round(float(tok[1:])) == 1:
+            try:
+                if any(tok[0] == "J" and round(num(tok[1:])) == 1 for tok in code[1:]):
                     measure_g29 = True
+            except ValueError:
+                res.unreadable += 1
         elif cmd == "M623":
             measure_g29 = False
         elif cmd == "SYNC":
             # "SYNC T<seconds>": time the AMS spends flushing (R1 or no R) or other machine time
             secs = None
             r = 1
-            for tok in code[1:]:
-                if tok[:1] == "T" and len(tok) > 1:
-                    secs = float(tok[1:])
-                elif tok[:1] == "R" and len(tok) > 1:
-                    r = round(float(tok[1:]))
+            try:
+                for tok in code[1:]:
+                    if tok[:1] == "T" and len(tok) > 1:
+                        secs = num(tok[1:])
+                    elif tok[:1] == "R" and len(tok) > 1:
+                        r = round(num(tok[1:]))
+            except ValueError:
+                res.unreadable += 1
+                continue
             if secs is not None:
                 calculate_time(0, secs, flush_role if r == 1 else None)
         elif c1 == "T":
@@ -1121,9 +1220,8 @@ def analyze(path: str | Path) -> Analysis:
                 k, sep, v = tok.partition("=")
                 if not sep:
                     continue
-                try:
-                    x = float(v)
-                except ValueError:
+                x = _number(v)
+                if x is None:
                     continue
                 if k == "ACCEL":
                     accel = min(x, max_accel) if max_accel else x

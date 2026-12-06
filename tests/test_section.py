@@ -47,9 +47,10 @@ class SectionTest(unittest.TestCase):
 
     def test_gaps_and_properties(self):
         sec = section.cut(self.folder, 1, self.an, "x", 10.0)
-        g = [x for x in section.gaps(sec) if x["index"] == 1]
-        self.assertEqual(len(g), 2)
-        self.assertAlmostEqual(g[0]["width"], 10 - 0.2 - 0.2 * math.sqrt(2), places=3)
+        spans = sec["layers"][0]["spans"]
+        gaps = [b[0] - a[1] for a, b in zip(spans, spans[1:])]   # the open space between material, as the page shows it
+        self.assertEqual(len(gaps), 2)
+        self.assertAlmostEqual(gaps[0], 10 - 0.2 - 0.2 * math.sqrt(2), places=3)
         expected_area = 2 * 0.2 * (0.4 + 0.4 + 0.4 * math.sqrt(2))
         self.assertAlmostEqual(sec["area_mm2"], expected_area, places=3)
         self.assertAlmostEqual(sec["centroid_z"], 0.2, places=4)

@@ -120,15 +120,3 @@ def properties(layers: list[dict]) -> dict:
     inertia = sum(w * (h ** 3 / 12 + h * (zc - zbar) ** 2) for w, h, zc in rows)
     return {"area_mm2": round(area, 3), "centroid_z": round(zbar, 4), "i_mm4": round(inertia, 3)}
 
-
-def gaps(section: dict, min_width: float = 0.05) -> list[dict]:
-    """Open spans between material on each layer (slots, channels, clearances), as sliced."""
-    out = []
-    for l in section["layers"]:
-        solid = _union(l["spans"])
-        for (a0, b0), (a1, b1) in zip(solid, solid[1:]):
-            width = a1 - b0
-            if width >= min_width:
-                out.append({"index": l["index"], "z": l["z"], "from": round(b0, 3), "to": round(a1, 3),
-                            "width": round(width, 3)})
-    return out

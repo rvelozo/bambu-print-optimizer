@@ -311,7 +311,8 @@ def measure(a, trace=None) -> dict:
             elif f in bridge_f:
                 # over open space, or over sparse infill inside the part (hidden): anything printed on
                 # the layer below under the line, leaving out a millimetre at each end where it's anchored
-                inner = ln <= 2.0
+                # (on the first layer the line lies on the plate: nothing is over air there)
+                inner = ln <= 2.0 or L == 1
                 if not inner:
                     ux, uy = (x1 - x0) / ln, (y1 - y0) / ln
                     sx0, sy0, sx1, sy1 = x0 + ux, y0 + uy, x1 - ux, y1 - uy

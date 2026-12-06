@@ -50,6 +50,7 @@ multi-filament project) point at copies; otherwise they skip.
 | `slicer_optimizer/launcher.py` | `slicer-opt open`: find or start the app in the background, open files in it, show them in the browser |
 | `macos/` | `make-app.sh` builds the "Slicer Optimizer" launcher app (AppleScript applet, 3mf Open With, icon from `render_icon.py`) |
 | `slicer_optimizer/web/` | Frontend: vanilla ES modules (app, layer view, charts, designer, section, 3D, prints, multicolor = the Colors tab; `shared.js` holds escaping, `safeColor`, formats and the keyboard helpers every tab uses), no build step; `tests/test_web.py` runs `tests/web/*.mjs` with node when it is installed |
+| `slicer_optimizer/web/vendor/` | Bundled third-party files, unchanged: three.js 0.160.0 (`three.module.js`, `addons/controls/OrbitControls.js`, MIT) and Barlow / Barlow Semi Condensed, Latin and Latin Extended woff2 from Google Fonts (`fonts.css`, OFL); the pages load nothing from another host |
 | `slicer_optimizer/catalog.json` | Goals and the settings the designer can search, with values and plain-language notes |
 | `slicer_optimizer/metrics.py` | Goal metrics per run (time, weight, cost, stiffness proxy, time at the flow cap) |
 | `slicer_optimizer/overview.py` | What a file is tuned for: its differences from the printer's default process (print-wide, objects, parts, filaments), the default rebuilt as a "reference" run, one-setting "revert" runs, the verdict |
@@ -136,7 +137,8 @@ on a cold cache every trial waited behind its two slices (300 s timeout).
   refuses while an app with other code runs (old code would list and re-slice
   the removed runs).
 - Every answer carries a Content-Security-Policy whose script hash is read
-  from web/index.html's import map, plus nosniff, X-Frame-Options DENY and
+  from web/index.html's import map (every source is `'self'`: nothing is loaded
+  from another host), plus nosniff, X-Frame-Options DENY and
   Referrer-Policy no-referrer. A per-project route answers 503 while the
   project's file is still being read (the page retries). DELETE on a project
   closes and hides it: its queued runs wait until the file is opened again.

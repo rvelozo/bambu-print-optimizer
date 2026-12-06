@@ -182,19 +182,19 @@ class Http(unittest.TestCase):
             self.assertEqual(policy["frame-ancestors"], "'none'", path)
             self.assertEqual((policy["object-src"], policy["base-uri"], policy["form-action"]), ("'none'", "'none'", "'self'"))
             self.assertEqual(policy["connect-src"], "'self'")
-            self.assertEqual(policy["style-src"], "'self' https://fonts.googleapis.com")
-            self.assertEqual(policy["font-src"], "https://fonts.gstatic.com")
+            self.assertEqual(policy["style-src"], "'self'")          # fonts and three.js are bundled:
+            self.assertEqual(policy["font-src"], "'self'")           # nothing comes from another host
             self.assertEqual(policy["img-src"], "'self' data: blob:")
             script = policy["script-src"].split()
             self.assertNotIn("'unsafe-inline'", script)
-            self.assertEqual(script[:2], ["'self'", "https://cdn.jsdelivr.net"])
+            self.assertEqual(script[:1], ["'self'"])
             # the one inline block the project page has, its import map, by its hash
             if '<script type="importmap">' in html:
                 block = html.split('<script type="importmap">', 1)[1].split("</script>", 1)[0]
                 digest = base64.b64encode(hashlib.sha256(block.encode()).digest()).decode()
-                self.assertEqual(script[2:], [f"'sha256-{digest}'"], path)
+                self.assertEqual(script[1:], [f"'sha256-{digest}'"], path)
             else:
-                self.assertEqual(script[2:], [], path)
+                self.assertEqual(script[1:], [], path)
 
     def test_the_policy_follows_the_page_on_disk(self):
         # the pages are read from disk on every request, so the import map can change under a running app
@@ -205,11 +205,11 @@ class Http(unittest.TestCase):
             page = web / "index.html"
             page.write_text('<html><script type="importmap">\r\n{"imports": {}}\r\n</script></html>')
             digest = base64.b64encode(hashlib.sha256(b'\n{"imports": {}}\n').digest()).decode()  # line ends as a browser reads them
-            self.assertIn(f"script-src 'self' https://cdn.jsdelivr.net 'sha256-{digest}';", self.server.content_security_policy())
+            self.assertIn(f"script-src 'self' 'sha256-{digest}';", self.server.content_security_policy())
             page.write_text("<html><body>no import map</body></html>")
-            self.assertIn("script-src 'self' https://cdn.jsdelivr.net;", self.server.content_security_policy())
+            self.assertIn("script-src 'self';", self.server.content_security_policy())
             page.unlink()
-            self.assertIn("script-src 'self' https://cdn.jsdelivr.net;", self.server.content_security_policy())
+            self.assertIn("script-src 'self';", self.server.content_security_policy())
 
     def test_text_says_its_encoding(self):
         self.serve()

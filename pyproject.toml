@@ -25,4 +25,4 @@ slicer-opt = "slicer_optimizer.cli:main"
 packages = ["slicer_optimizer"]
 
 [tool.setuptools.package-data]
-slicer_optimizer = ["catalog.json", "settings_layout.json", "snapmaker_option_kinds.json", "web/*"]
+slicer_optimizer = ["catalog.json", "settings_layout.json", "snapmaker_option_kinds.json", "web/*", "web/vendor/three/*", "web/vendor/three/addons/controls/*", "web/vendor/fonts/*"]

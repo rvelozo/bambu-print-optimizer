@@ -282,10 +282,9 @@ The app's features are also commands:
 Everything stays on your computer. The app listens only on 127.0.0.1 and has
 no login, so don't expose it to a network. It reads your `.3mf` files and
 never writes to them. A file dropped on the page is copied into the app's data
-folder. The pages load their fonts from fonts.googleapis.com and
-fonts.gstatic.com, and the 3D view loads three.js from cdn.jsdelivr.net; nothing
-else leaves your computer, and the pages are served with a policy that allows
-no other source. Test print results
+folder. The pages load nothing from the internet: three.js and the Barlow fonts
+are bundled with the app, and the pages are served with a policy that allows no
+other source, so the app also works offline. Test print results
 are kept in `calibration.json` in the data folder, for every project.
 
 Snapmaker Orca's command line starts a Sentry crash-reporting session each
@@ -317,3 +316,7 @@ GNU Affero General Public License v3 (see `LICENSE`). The time estimator in
 `slicer_optimizer/gcode.py` is a port of `GCodeProcessor.cpp` from
 [Bambu Studio](https://github.com/bambulab/BambuStudio), and the preview uses
 Bambu Studio's feature colors; Bambu Studio is AGPL-3.0, so this project is too.
+
+Bundled in `slicer_optimizer/web/vendor/`: [three.js](https://threejs.org) 0.160.0
+(MIT, `three/LICENSE`) and the [Barlow](https://github.com/jpt/barlow) fonts,
+Latin subsets (SIL Open Font License 1.1, `fonts/OFL.txt`).

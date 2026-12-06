@@ -1,4 +1,4 @@
-// 3D view of a run's toolpaths. three.js comes from cdn.jsdelivr.net and is only
+// 3D view of a run's toolpaths. three.js is bundled in web/vendor and is only
 // loaded when this tab opens, so the rest of the app works offline.
 import { featureColor } from "./colors.js";
 import { latest, seg } from "./shared.js";
@@ -32,7 +32,7 @@ async function loadThree() {
     ui.three = { THREE, OrbitControls };
     return true;
   } catch (e) {
-    document.getElementById("v3-note").textContent = "The 3D view needs three.js from cdn.jsdelivr.net, which couldn't be reached.";
+    document.getElementById("v3-note").textContent = "The 3D view couldn't load three.js (web/vendor/three).";
     return false;
   }
 }

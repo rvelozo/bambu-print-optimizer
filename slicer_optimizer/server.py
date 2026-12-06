@@ -942,7 +942,7 @@ class Hub:
 
 # The pages show names and values from project files that come from anywhere. These keep a
 # page that slipped something through from doing much with it: no framing by another site,
-# no guessing a file's type, no address of this app sent along to the font and script hosts.
+# no guessing a file's type, no address of this app sent along anywhere.
 SECURITY_HEADERS = (("X-Content-Type-Options", "nosniff"), ("X-Frame-Options", "DENY"),
                     ("Referrer-Policy", "no-referrer"))
 _IMPORT_MAP = re.compile(rb"""<script\b[^>]*\btype\s*=\s*["']?importmap["']?[^>]*>(.*?)</script\s*>""", re.S | re.I)
@@ -950,8 +950,8 @@ _csp: tuple | None = None  # (index.html's time and size, the policy made for it
 
 
 def content_security_policy() -> str:
-    """Scripts only from the app itself and the three.js CDN, plus the one inline block the
-    project page has: its import map, allowed by its hash. The hash is read from web/index.html
+    """Everything from the app itself (three.js and the fonts are bundled in web/vendor), plus
+    the one inline block the project page has: its import map, allowed by its hash. The hash is read from web/index.html
     as it is on disk now (the pages are served from disk, so they can change under a running app)."""
     global _csp
     page = WEB / "index.html"
@@ -972,10 +972,10 @@ def content_security_policy() -> str:
             inline = f" 'sha256-{base64.b64encode(hashlib.sha256(text).digest()).decode()}'"
         _csp = (key, "; ".join([
             "default-src 'self'",
-            f"script-src 'self' https://cdn.jsdelivr.net{inline}",
-            "style-src 'self' https://fonts.googleapis.com",
+            f"script-src 'self'{inline}",
+            "style-src 'self'",
             "style-src-attr 'unsafe-inline'",
-            "font-src https://fonts.gstatic.com",
+            "font-src 'self'",
             "img-src 'self' data: blob:",
             "connect-src 'self'",
             "object-src 'none'",
@@ -1268,9 +1268,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(403, "forbidden")
         if not path.is_file():
             return self._error(404, "not found")
-        ctype = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
-        if path.suffix == ".js":
-            ctype = "text/javascript"
+        ctype = {".js": "text/javascript", ".mjs": "text/javascript", ".css": "text/css",
+                 ".woff2": "font/woff2"}.get(path.suffix) or mimetypes.guess_type(path.name)[0] or "application/octet-stream"
         self._send(200, path.read_bytes(), ctype)
 
 

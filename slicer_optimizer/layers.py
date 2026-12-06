@@ -42,7 +42,7 @@ from pathlib import Path
 
 from . import fmt, gcode, quality, stores
 
-VERSION = 14
+VERSION = 15
 MERGE_WIDTH_MM = 0.02
 OUTLINE_CLOSE_MM = 1.0
 MERGE_SPEED_REL = 0.05
@@ -370,7 +370,9 @@ def build(a: gcode.Analysis, with_quality: bool = True) -> tuple[dict, bytes]:
         "feature_totals": {a.features[f]: {"time_s": round(t, 3), "volume_mm3": round(vol, 2), "length_mm": round(ln, 1)}
                            for f, (t, vol, ln) in feature_totals.items()},
         "extruded_mm": round(a.extruded_mm, 3),
-        "unreadable_lines": a.unreadable,  # G-code lines skipped because a number in them couldn't be read
+        "unreadable_lines": a.unreadable,
+        # manual filament changes (M600 / PAUSE): the layer, its height, the tool printing then
+        "pauses": [{"layer": p["layer"], "z": round(p["z"], 3), "tool": p["tool"]} for p in a.pauses],  # G-code lines skipped because a number in them couldn't be read
         "flow": {"cap": cap, "p95": round(_percentile_of_arrays(a.flow, seg_len_of, 0.95), 3),
                  "max": round(max(a.flow, default=0.0), 3),
                  "near_cap_s": round(sum(l["near_cap_s"] for l in layers), 2)},
@@ -397,8 +399,15 @@ def _filament_use(a: gcode.Analysis, fil: dict, tool_totals: dict[int, dict[str,
     (one per layer it prints on, more if it comes back), and the visits that put less into the part
     than into the tower. "grams" is all of it. "slicer_g" is the slicer's own total for the slot, to
     check the count against. A filament the G-code names no density for is weighed at ASSUMED_DENSITY
-    and says so ("density_assumed")."""
+    and says so ("density_assumed"). When the print pauses for a manual filament change,
+    "after_pause_g" is the part of it printed after the first pause: on a toolchanger a head can get
+    another spool there, so the plastic before and after can be two different filaments."""
     density = {f["slot"]: f["density"] for f in fil.get("filaments", [])}
+    pause_at = a.pauses[0]["segment"] if a.pauses else None
+    after: dict[int, float] = {}
+    if pause_at is not None:
+        for i in range(pause_at, len(a.volume)):
+            after[a.tool[i]] = after.get(a.tool[i], 0.0) + a.volume[i]
     colour = {f["slot"]: f.get("colour") for f in fil.get("filaments", [])}
     name = {f["slot"]: f.get("name") for f in fil.get("filaments", [])}
     each_g = a.header.get("filament_g_each") or []
@@ -429,6 +438,7 @@ def _filament_use(a: gcode.Analysis, fil: dict, tool_totals: dict[int, dict[str,
             "last_layer": on_layers[-1] if on_layers else None,
             "visits": len(visits),
             "visits_more_tower_than_part": sum(1 for v in visits if v["part"] < v["tower"]),
+            "after_pause_g": round(after.get(tool, 0.0) * d / 1000, 3) if pause_at is not None else None,
         })
     return {"tool_changes": a.tool_changes, "by_filament": out,
             "tower_g": round(sum(f["tower_g"] for f in out), 3), "support_g": round(sum(f["support_g"] for f in out), 3),

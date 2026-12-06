@@ -197,6 +197,33 @@ class Project:
         ids = list(dict.fromkeys(self.plate(index).object_ids))
         return [self.object(i) for i in ids]
 
+    def pause_notes(self, plate: int) -> list[dict]:
+        """The pauses and filament changes the slicer's layer ruler holds for a plate
+        (Metadata/custom_gcode_per_layer.xml): height, kind and the note typed with it.
+        Text from the file, shown as text; [] when there is none or it can't be read."""
+        try:
+            with zipfile.ZipFile(self._source()) as z:
+                info = z.getinfo("Metadata/custom_gcode_per_layer.xml")
+                if info.file_size > 1 << 20:
+                    return []
+                root = ET.fromstring(z.read(info))
+        except (KeyError, zipfile.BadZipFile, ET.ParseError, OSError):
+            return []
+        kinds = {"0": "color change", "1": "pause", "2": "tool change", "3": "template", "4": "custom G-code"}
+        out = []
+        for p in root.iter("plate"):
+            info = p.find("plate_info")
+            if info is None or str(info.get("id")) != str(plate):
+                continue
+            for layer in p.iter("layer"):
+                try:
+                    z = round(float(layer.get("top_z")), 3)
+                except (TypeError, ValueError):
+                    continue
+                out.append({"z": z, "kind": kinds.get(str(layer.get("type")), "custom G-code"),
+                            "note": str(layer.get("extra") or "")[:300]})
+        return out
+
     def plate_of(self, object_id: str) -> int | None:
         for p in self.plates:
             if object_id in p.object_ids:

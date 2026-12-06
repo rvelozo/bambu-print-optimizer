@@ -292,6 +292,9 @@ class Analysis:
         # Plastic purged between colors (an AMS flush), mm³ by the tool it went through. It is fed
         # with the nozzle parked, so it is no toolpath; the slicer counts it in each filament's total.
         self.flush_mm3: dict[int, float] = {}
+        # where the print stops for a manual filament change (M600, or Klipper's PAUSE): the layer,
+        # its height and how many extrusion segments came before, so plastic can be told before / after
+        self.pauses: list[dict] = []
 
     def _id(self, table: list[str], name: str) -> int:
         try:
@@ -1168,6 +1171,9 @@ def analyze(path: str | Path) -> Analysis:
                 res.unreadable += 1
         elif cmd == "M623":
             measure_g29 = False
+        elif cmd == "M600" or cmd == "PAUSE":
+            res.pauses.append({"layer": len(res.layers) - 1, "z": res.layers[-1]["z"], "segment": len(res.x0),
+                               "tool": seg_tool if seg_tool != NO_TOOL else None})
         elif cmd == "SYNC":
             # "SYNC T<seconds>": time the AMS spends flushing (R1 or no R) or other machine time
             secs = None

@@ -45,7 +45,7 @@ from .prints import ISSUES, OUTCOMES, PrintLog
 from .project3mf import Change, Project, ProjectError
 from .trial import PlannedChange, Trial, save_variant
 
-METRICS_VERSION = 14  # bump to recompute stored run metrics (from each run's own cached slice) on startup
+METRICS_VERSION = 15  # bump to recompute stored run metrics (from each run's own cached slice) on startup
 DATA = paths.data_dir()
 PACKAGE = Path(__file__).parent
 WEB = PACKAGE / "web"
@@ -415,7 +415,10 @@ class App:
             "support_s": round(support_s, 2), "noise_s": res.noise_s, "samples": res.samples,
             "tolerance_s": round(res.tolerance_s, 2), "wall_s": res.wall_s, "analysis_s": round(analysis_s, 2),
             "feature_s": {k: round(v, 2) for k, v in feature_s.items()}, "feature_s_from": feature_from,
-            "tool_changes": res.tool_changes if res.tool_changes is not None else (analysis.get("filaments") or {}).get("tool_changes"),
+            # counted from the toolpaths: the same as the slicer's figure where it writes one (owl 1756,
+            # column plate 80), and right where it writes none (no prime tower: 688 on a 4-head plate it read as 0)
+            "tool_changes": (analysis.get("filaments") or {}).get("tool_changes", res.tool_changes),
+            "pauses": analysis.get("pauses") or [],
             "layers": res.layers,
             "filament_g": {str(k): round(v, 3) for k, v in res.filament_g.items()},
             # where the plastic goes (counted from the toolpaths), for multi-filament plates
@@ -445,6 +448,7 @@ class App:
                              "overrides": o.overrides, "filament": pr.filament_for(o),
                              "parts": [{"id": x.id, "name": x.name, "overrides": x.overrides} for x in o.parts if x.overrides]})
             plates.append({"index": p.index, "name": p.name, "objects": objs, "settings": p.settings,
+                           "pause_notes": pr.pause_notes(p.index),
                            "thumbnail": _thumbnail_name(pr.source_bytes(), p.index) is not None})
         uploaded = bool(meta.get("uploaded"))
         colours = pr.print_settings.get("filament_colour") or []

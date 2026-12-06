@@ -465,3 +465,19 @@ class Routes(unittest.TestCase):
         self.assertTrue(self.app.colorplans.items[plan["id"]]["stopped"])
         self.call("DELETE", ["colors", plan["id"]])
         self.assertIsNone(self.call("GET", ["colors"], qs={"plate": "1"})["plan"])
+
+
+class TestPlateDefaults(unittest.TestCase):
+    """The test plate form starts on the core the painted colors sit on."""
+
+    def ctx(self, base, pairs, surfaces):
+        return {"base": base, "pairs": [list(p) for p in pairs], "surfaces": surfaces, "painted": sorted({s for s, _ in pairs})}
+
+    def test_one_core(self):
+        d = multicolor._test_plate_defaults(self.ctx(4, [(1, 4), (2, 4), (3, 4)], [1, 2, 3]))
+        self.assertEqual((d["core"], d["surfaces"]), (4, [1, 2, 3]))
+
+    def test_objects_with_their_own_cores_pick_the_painted_one(self):
+        # a body made of colored parts on filament 1 and a head painted white, red and brown over beige (3)
+        d = multicolor._test_plate_defaults(self.ctx(None, [(1, 3), (2, 3), (4, 3)], [1, 2, 4]))
+        self.assertEqual((d["core"], d["surfaces"]), (3, [1, 2, 4]))

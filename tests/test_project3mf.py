@@ -425,3 +425,28 @@ class OnePerSlotOrOnePerVariant(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PauseNotes(unittest.TestCase):
+    """The pauses in the slicer's layer ruler, with the note typed for them."""
+
+    def project_with(self, xml: bytes | None):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        path = make_project(Path(d.name) / "p.3mf")
+        if xml is not None:
+            with zipfile.ZipFile(path, "a") as z:
+                z.writestr("Metadata/custom_gcode_per_layer.xml", xml)
+        return Project(path)
+
+    def test_a_pause_and_its_note(self):
+        p = self.project_with(b'<?xml version="1.0"?><custom_gcodes_per_layer><plate><plate_info id="1" />'
+                              b'<layer top_z="39.13" type="1" extruder="1" color="" extra="H2: red to pink | H4: green to brown" gcode="M600" />'
+                              b'<mode value="MultiExtruder" /></plate></custom_gcodes_per_layer>')
+        self.assertEqual(p.pause_notes(1), [{"z": 39.13, "kind": "pause", "note": "H2: red to pink | H4: green to brown"}])
+        self.assertEqual(p.pause_notes(2), [])
+
+    def test_none_or_unreadable(self):
+        self.assertEqual(self.project_with(None).pause_notes(1), [])
+        self.assertEqual(self.project_with(b"<not xml").pause_notes(1), [])
+        self.assertEqual(self.project_with(b'<c><plate><plate_info id="1"/><layer top_z="x" type="1"/></plate></c>').pause_notes(1), [])

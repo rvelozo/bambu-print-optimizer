@@ -258,7 +258,7 @@ class MetricsFromTheCache(Base):
             app.load()
             self.work(app)
         for r in app.runs.runs.values():
-            self.assertEqual((r["metrics"]["v"], r["metrics"]["rebase_missing"]), (14, missing))
+            self.assertEqual((r["metrics"]["v"], r["metrics"]["rebase_missing"]), (self.server.METRICS_VERSION, missing))
 
     def test_a_slice_the_cache_lost_is_sliced_again(self):
         app = self.hub.open(self.file)

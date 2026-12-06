@@ -36,7 +36,7 @@ function deltaHtml(d, kind, small) {
   if (d == null) return "";
   const dd = delta(kind === "g" ? "grams" : kind, d);
   if (dd.same) return `<span class="muted">same</span>`;
-  if (small) return `<span class="muted">${dd.text} (within the slicer's repeat noise)</span>`;
+  if (small) return `<span class="muted">${dd.text}*</span>`;   // the table's footnote says what * means
   return `<span class="${dd.cls}">${dd.text}</span>`;
 }
 
@@ -68,6 +68,11 @@ function valueLabel(app, key, v) {
 }
 
 const baseline = (app) => baselineOf(app);
+// A plate without a prime tower: its columns, bars and card would only ever read 0.00 g
+const towerless = () => {
+  const f = ui.an && ui.an.filaments, ctx = ui.data && ui.data.context;
+  return !!(ctx && ctx.tower === false) && !(f && (f.tower_g || 0) > 0.005);
+};
 const usable = (r) => r && r.status === "done" && r.metrics;
 
 // ---- layout -------------------------------------------------------------------------------
@@ -229,11 +234,15 @@ function drawPlastic(app, base) {
     const coreSlot = ui.data.context && ui.data.context.base;
     const max = Math.max(...f.by_filament.map((x) => x.grams), 0.001);
     const purged = f.by_filament.some((x) => (x.flush_g || 0) > 0.005) || (f.flush_g || 0) > 0.005;
+    const noTower = towerless();
+    const pauses = an.pauses || [];
     const rows = f.by_filament.filter((x) => x.grams > 0.005 || share[x.slot]).map((x) => {
       const w = (g) => `${(100 * (g || 0)) / max}%`;
       const flush = x.flush_g || 0;
-      const label = `In the part ${g2(x.part_g)}, on the prime tower ${g2(x.tower_g)}` + (flush > 0.005 ? `, purged between colors ${g2(flush)}` : "") +
+      const label = `In the part ${g2(x.part_g)}` + (noTower ? "" : `, on the prime tower ${g2(x.tower_g)}`) + (flush > 0.005 ? `, purged between colors ${g2(flush)}` : "") +
         (x.support_g > 0.005 ? `, supports ${g2(x.support_g)}` : "");
+      const after = pauses.length && x.after_pause_g != null && x.after_pause_g > 0.005 && x.grams - x.after_pause_g > 0.005
+        ? ` · <strong>${g2(x.grams - x.after_pause_g)} before the pause, ${g2(x.after_pause_g)} after</strong>` : "";
       const colour = safeColor(x.colour);
       return `<tr>
         <td class="mc-fname">${filamentLabel(app, x.slot)}${x.slot === coreSlot ? ` <span class="tag">${explained("core", "The objects on this plate are made of this filament.")}</span>` : ""}</td>
@@ -242,7 +251,7 @@ function drawPlastic(app, base) {
           <span class="mc-seg tower" style="width:${w(x.tower_g)};--c:${colour}"></span>
           ${flush > 0.005 ? `<span class="mc-seg flush" style="width:${w(flush)};--c:${colour}"></span>` : ""}
           <span class="mc-seg support" style="width:${w((x.support_g || 0) + (x.other_g || 0))};--c:${colour}"></span></div>
-          <div class="mc-barnums">${g2(x.part_g)} in the part · ${g2(x.tower_g)} on the tower${flush > 0.005 ? ` · ${g2(flush)} purged` : ""}${x.support_g > 0.005 ? ` · ${g2(x.support_g)} supports` : ""}</div></td>
+          <div class="mc-barnums">${g2(x.part_g)} in the part${noTower ? "" : ` · ${g2(x.tower_g)} on the tower`}${flush > 0.005 ? ` · ${g2(flush)} purged` : ""}${x.support_g > 0.005 ? ` · ${g2(x.support_g)} supports` : ""}${after}</div></td>
         <td><strong>${g2(x.grams)}</strong></td>
         <td>${share[x.slot] != null ? `${Math.round(100 * share[x.slot])}%` : "–"}</td>
         <td>${esc(x.layers)}${x.first_layer != null ? ` <span class="muted small">(${esc(x.first_layer)}–${esc(x.last_layer)})</span>` : ""}</td></tr>`;
@@ -253,16 +262,20 @@ function drawPlastic(app, base) {
       <div class="opt-stats">
         ${stat(`${cap("tool change")}s`, (m.tool_changes ?? f.tool_changes ?? 0).toLocaleString())}
         ${stat("In the part", `${g2(f.part_g)} <span class="muted small">${pct(f.part_g, m.grams)}</span>`)}
-        ${stat("On the prime tower", `${g2(tower)} <span class="muted small">${pct(tower, m.grams)}</span>`)}
+        ${noTower ? "" : stat("On the prime tower", `${g2(tower)} <span class="muted small">${pct(tower, m.grams)}</span>`)}
+        ${pauses.length ? stat(pauses.length === 1 ? "Manual pause" : "Manual pauses", pauses.map((p) => `${esc(Number(p.z).toFixed(2))} mm`).join(", ")) : ""}
         ${(f.flush_g || 0) > 0.005 ? stat("Purged between colors", `${g2(f.flush_g)} <span class="muted small">${pct(f.flush_g, m.grams)}</span>`) : ""}
         ${f.support_g > 0.005 ? stat("Supports", `${g2(f.support_g)} <span class="muted small">${pct(f.support_g, m.grams)}</span>`) : ""}
       </div>
       ${note ? `<p class="muted small">${esc(note)}</p>` : ""}
-      <p class="mc-lead">Each ${term("tool change")} first pushes the new filament through the ${term("prime tower")}, so the more often colors
-        alternate, the more plastic goes there instead of into the part.${purged ? " Plastic purged between colors is what the printer pushes out to clear the last color before the new one prints." : ""}
+      ${pauseNote(app, pauses)}
+      <p class="mc-lead">${noTower
+        ? `This plate prints without a ${term("prime tower")}: after each ${term("tool change")} the new color starts on the part itself, so nothing is spent priming, and the time goes into the changes themselves.`
+        : `Each ${term("tool change")} first pushes the new filament through the ${term("prime tower")}, so the more often colors
+        alternate, the more plastic goes there instead of into the part.`}${purged ? " Plastic purged between colors is what the printer pushes out to clear the last color before the new one prints." : ""}
         The surface column is each filament's share of the painted surface; the layers column is how many layers it prints on (first to last).</p>
       <div class="chart"><table class="table mc-fil">
-        <tr><th>Filament</th><th class="mc-barcell"><span class="mc-key part"></span>part <span class="mc-key tower"></span>prime tower${
+        <tr><th>Filament</th><th class="mc-barcell"><span class="mc-key part"></span>part ${noTower ? "" : `<span class="mc-key tower"></span>prime tower`}${
           purged ? ` <span class="mc-key flush"></span>purged` : ""} <span class="mc-key support"></span>supports</th>
           <th>Total</th><th>Surface</th><th>Layers</th></tr>
         ${rows}</table></div>
@@ -296,8 +309,10 @@ function drawAdjust(app, base) {
   if (!once("adjust", sig, () => {
     const box = $("mc-adjust");
     if (!ctx) { box.innerHTML = `<h2 id="mc-adjust-h">What you can change</h2><p class="muted">Reading the model's paint…</p>`; return; }
-    const main = ORDER.filter((k) => d.knobs[k] && !d.knobs[k].off_by_default);
-    const extra = ORDER.filter((k) => d.knobs[k] && d.knobs[k].off_by_default);
+    // on a plate without a prime tower, its settings change nothing: they wait under "More adjustments"
+    const noTowerKeys = towerless() ? [PRIME] : [];
+    const main = ORDER.filter((k) => d.knobs[k] && !d.knobs[k].off_by_default && !noTowerKeys.includes(k));
+    const extra = ORDER.filter((k) => d.knobs[k] && (d.knobs[k].off_by_default || noTowerKeys.includes(k)));
     box.innerHTML = `<h2 id="mc-adjust-h">What you can change</h2>
       <p class="mc-lead">Each adjustment below is measured by slicing this plate with it, on its own. Values marked "needs a test print"
         are measured and shown, but kept out of the recommendation until a test print shows they look right.</p>
@@ -307,6 +322,12 @@ function drawAdjust(app, base) {
         <div class="mc-cards">${extra.map((k) => card(app, k, base)).join("")}</div></details>`;
     // opened by hand, it stays open when a finished slice redraws this part
     $("mc-more").ontoggle = () => { ui.moreOpen = $("mc-more").open; };
+    for (const b of box.querySelectorAll("[data-compare]")) b.onclick = () => withButton(b, () => compare(app, b.dataset.compare));
+    for (const b of box.querySelectorAll("[data-save]")) b.onclick = () => withButton(b, async () => {
+      await app.poll();
+      const run = app.runById(b.dataset.save);
+      if (run) await app.saveRun(run);
+    });
     for (const cb of box.querySelectorAll("input[data-include]")) cb.onchange = () => {
       cb.checked ? ui.include.add(cb.dataset.include) : ui.include.delete(cb.dataset.include);
       ui.sigs = {};
@@ -370,30 +391,59 @@ function tries(app, key) {
 
 function testState(e) {
   // the reason is text in the cell: which test, at which value, is what the reader needs here
+  // no limit needs no test (the color runs all the way through); anything else proven was printed and recorded
+  if (e.proven && e.key === DEPTH && String(e.value) === "0") return `<span class="mc-ok">no test needed: the color runs all the way through</span>`;
   if (e.proven) return `<span class="mc-ok">✓ tested: looked right on this printer</span>`;
   return `<span class="mc-need">${esc(e.why || "needs a test print")}</span>`;
 }
 
 function optionsTable(app, key, effects, base) {
   const bm = base && base.metrics;
+  const noTower = towerless();
   const rows = effects.map((e) => {
     let cells;
     if (e.measured) {
       const small = e.small || {};
       cells = `<td>${fmtTime(e.goals.time_s)} ${deltaHtml(e.deltas.time_s, "time", small.time_s)}</td>
         <td>${g2(e.goals.grams)} ${deltaHtml(e.deltas.grams, "g", small.grams)}</td>
-        <td>${g2(e.goals.tower_g)} ${deltaHtml(e.deltas.tower_g, "g")}</td>
+        ${noTower ? "" : `<td>${g2(e.goals.tower_g)} ${deltaHtml(e.deltas.tower_g, "g")}</td>`}
         <td>${(e.goals.tool_changes ?? 0).toLocaleString()} ${deltaHtml(e.deltas.tool_changes, "count")}</td>`;
     } else {
       const st = { queued: "waiting to slice", slicing: "slicing…", analysing: "reading the G-code…", error: `failed: ${e.error || ""}`, cancelled: "stopped" }[e.status] || e.status;
-      cells = `<td colspan="4" class="muted">${esc(st)}</td>`;
+      cells = `<td colspan="${noTower ? 3 : 4}" class="muted">${esc(st)}</td>`;
     }
+    // any measured value can be looked at and taken, not only the recommended one
+    const label = `${ui.data.knobs[key] ? ui.data.knobs[key].label : key} ${valueText(key, e.value)}`;
+    const take = e.measured && e.run_id ? `<button type="button" class="link" data-compare="${esc(e.run_id)}" aria-label="Compare ${esc(label)} with the current settings, layer by layer">Compare</button>
+      <button type="button" class="link" data-save="${esc(e.run_id)}" aria-label="Save ${esc(label)} as a .3mf">Save as .3mf</button>` : "";
     const depth = esc((e.with || {})[DEPTH]);
     const at = key === CORE ? ` <span class="muted small">at ${depth} mm</span>` : key === INTERLOCK ? ` <span class="muted small">with ${depth} mm depth</span>` : "";
-    return `<tr class="${e.measured && !e.helps ? "muted" : ""}"><td class="mc-v">${valueLabel(app, key, e.value)}${at}</td>${cells}<td class="mc-t">${testState(e)}</td></tr>`;
+    return `<tr class="${e.measured && !e.helps ? "mc-costs" : ""}"><td class="mc-v">${valueLabel(app, key, e.value)}${at}${take ? `<div class="mc-take">${take}</div>` : ""}</td>${cells}<td class="mc-t">${testState(e)}</td></tr>`;
   }).join("");
-  const now = bm ? `<tr class="mc-nowrow"><td class="mc-v">now</td><td>${fmtTime(bm.total_s)}</td><td>${g2(bm.grams)}</td><td>${g2(bm.tower_g)}</td><td>${(bm.tool_changes ?? 0).toLocaleString()}</td><td></td></tr>` : "";
-  return `<div class="chart"><table class="table mc-opts"><tr><th>Value</th><th>Print time</th><th>Plastic</th><th>Prime tower</th><th>${cap("tool change")}s</th><th>Test print</th></tr>${now}${rows}</table></div>`;
+  const now = bm ? `<tr class="mc-nowrow"><td class="mc-v">now</td><td>${fmtTime(bm.total_s)}</td><td>${g2(bm.grams)}</td>${noTower ? "" : `<td>${g2(bm.tower_g)}</td>`}<td>${(bm.tool_changes ?? 0).toLocaleString()}</td><td></td></tr>` : "";
+  const anySmall = effects.some((e) => e.measured && e.small && (e.small.time_s || e.small.grams));
+  return `<div class="chart"><table class="table mc-opts"><tr><th>Value</th><th>Print time</th><th>Plastic</th>${noTower ? "" : "<th>Prime tower</th>"}<th>${cap("tool change")}s</th><th>Test print</th></tr>${now}${rows}</table></div>
+    ${anySmall ? `<p class="muted small">* Smaller than the slicer's repeat noise: no real change.</p>` : ""}`;
+}
+
+// The value as plain text, for button names
+function valueText(key, v) {
+  if (key === DEPTH) return v === "0" ? "no limit" : `${v} mm`;
+  if (key === PRIME) return `${v} mm³`;
+  if (key === CORE) return `filament ${v}`;
+  return String(v);
+}
+
+// A print that stops for a manual filament change: where, the note the file gives, and what it means here
+function pauseNote(app, pauses) {
+  if (!pauses.length) return "";
+  const plate = (app.state.project.plates || []).find((p) => p.index === app.state.plate) || {};
+  const notes = (plate.pause_notes || []).map((n) => n.note).filter(Boolean);
+  const where = pauses.map((p) => `${esc(Number(p.z).toFixed(2))} mm (layer ${esc(p.layer)})`).join(", ");
+  return `<p class="mc-note">This print stops ${pauses.length === 1 ? "once" : `${pauses.length} times`}, at ${where}, for a manual filament change${
+    notes.length ? `: <q>${notes.map(esc).join("; ")}</q>` : ""}. A head loaded with another spool there prints a second filament under the
+    same number, so each filament's grams below count both, and are split before and after the pause. The colors and names shown are the
+    ones the project lists, and test results are recorded under them too.</p>`;
 }
 
 // ---- pictures ---------------------------------------------------------------------------
@@ -425,6 +475,7 @@ function picture(app, key, effects, base) {
     return `${depthSvg(surf, core, 0)}${depthSvg(surf, core, 2)}<figcaption class="mc-cap">One layer, seen from above: colors running to the middle, and a 2 mm skin over the core</figcaption>`;
   }
   if (key === CORE) {
+    if (!ctx.base) return `<figcaption class="mc-cap">Each object here has its own core filament (or is made of colored parts), so there is no single core to change</figcaption>`;
     const pr = ui.data.paint.result;
     const cands = [ctx.base, ...(ctx.base_candidates || []).filter((s) => s !== ctx.base)].filter(Boolean).slice(0, 2);
     const share = Object.fromEntries(((pr && pr.by_filament) || []).map((x) => [x.slot, x.share]));
@@ -688,7 +739,7 @@ function resultCard(app, r, bm, title, primary, note = "") {
   const stats = g && bm ? [
     ["Print time", fmtTime(bm.total_s), fmtTime(g.time_s), deltaHtml(g.time_s - bm.total_s, "time")],
     ["Plastic", g2(bm.grams), g2(g.grams), deltaHtml(g.grams - bm.grams, "g")],
-    ["Prime tower", g2(bm.tower_g), g2(g.tower_g), deltaHtml((g.tower_g || 0) - (bm.tower_g || 0), "g")],
+    ...(towerless() ? [] : [["Prime tower", g2(bm.tower_g), g2(g.tower_g), deltaHtml((g.tower_g || 0) - (bm.tower_g || 0), "g")]]),
     [`${cap("tool change")}s`, (bm.tool_changes ?? 0).toLocaleString(), (g.tool_changes ?? 0).toLocaleString(), deltaHtml((g.tool_changes || 0) - (bm.tool_changes || 0), "count")],
   ].map(([l, a, b, dd]) => `<div class="opt-stat"><div class="label">${l}</div><div class="value"><span class="muted">${a}</span> → ${b}</div><div class="delta">${dd}</div></div>`).join("")
     : `<p class="muted">${esc({ queued: "Waiting to slice", slicing: "Slicing…", analysing: "Reading the G-code…" }[r.status] || r.error || r.status)}</p>`;

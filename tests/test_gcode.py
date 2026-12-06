@@ -515,6 +515,27 @@ class SnapmakerOrcaTest(unittest.TestCase):
         self.assertEqual(a.header["time"], 65)
         self.assertEqual(a.header["filament_mm_each"], [1.5, 0.0, 0.8])
 
+    def test_a_manual_pause_is_noted_with_what_comes_after(self):
+        # a toolchanger print that stops once for a spool swap (M600, as in the layer-change G-code)
+        body = self.BODY.replace("G1 X0 Y20 E0.1\nT2\n", "G1 X0 Y20 E0.1\n;PAUSE_PRINT\nM600\nT2\n")
+        a = self.run_body(body)
+        self.assertEqual(len(a.pauses), 1)
+        self.assertEqual(a.pauses[0]["layer"], 2)
+        self.assertAlmostEqual(a.pauses[0]["z"], 0.45)
+        self.assertEqual(a.pauses[0]["tool"], 0)          # tool 0 was printing when it stopped
+        self.assertEqual(a.pauses[0]["segment"], 4)       # four extrusions came before
+        an, _ = layers.build(a)
+        self.assertEqual(an["pauses"], [{"layer": 2, "z": 0.45, "tool": 0}])
+        after = {f["slot"]: f["after_pause_g"] for f in an["filaments"]["by_filament"]}
+        self.assertEqual(after[1], 0.0)                   # tool 0 printed nothing after the pause
+        self.assertGreater(after[3], 0.0)                 # tool 2 printed its last two lines after it
+        self.assertLess(after[3], [f for f in an["filaments"]["by_filament"] if f["slot"] == 3][0]["grams"])
+
+    def test_without_a_pause_nothing_is_split(self):
+        an, _ = layers.build(self.run_body(self.BODY))
+        self.assertEqual(an["pauses"], [])
+        self.assertTrue(all(f["after_pause_g"] is None for f in an["filaments"]["by_filament"]))
+
     def test_tool_change_time_and_klipper_acceleration(self):
         a = self.run_body(self.BODY)
         # T2 at the start comes from tool 0, but with fewer than two queued moves Orca drops its time

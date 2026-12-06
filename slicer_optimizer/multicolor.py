@@ -936,6 +936,22 @@ def register(app) -> None:
                            "POST testplate": post_testplate})
 
 
+def _test_plate_defaults(ctx: dict) -> dict:
+    """What the test plate form starts with: the plate's core and the colors painted over it. When the
+    objects have different cores, the core that most painted colors sit on (a painted head over beige
+    rather than a body made of colored parts), with its own colors."""
+    core, surfaces = ctx["base"], ctx["surfaces"]
+    pairs_ = pairs(ctx)
+    if core is None and pairs_:
+        count: dict[int, int] = {}
+        for _, b in pairs_:
+            count[b] = count.get(b, 0) + 1
+        core = max(count, key=lambda b: (count[b], -b))
+        surfaces = sorted({s for s, b in pairs_ if b == core})
+    return {"core": core, "surfaces": surfaces[:testplate.MAX_SURFACES], "depths": list(testplate.DEPTHS),
+            "zone_mm": testplate.ZONE, "column_mm": [2 * testplate.A, 2 * testplate.B]}
+
+
 def calibration_view(app, plate: int) -> dict:
     """The test prints recorded for this project's printer, and which concern this plate's filaments."""
     ctx = app.colorplans.context(plate) or context(app.project, plate, None, None)
@@ -958,6 +974,4 @@ def calibration_view(app, plate: int) -> dict:
     prime = {str(s): calibration.floor(records, "prime_volume", ctx["printer"], ids.get(s)) for s in used(ctx)}
     return {"printer": ctx["printer"], "records": records, "depth_floors": floors, "pair_floors": pair_floors,
             "prime_floors": prime, "base": ctx["base"], "surfaces": ctx["surfaces"],
-            "test_plate": {"core": ctx["base"], "surfaces": ctx["surfaces"][:testplate.MAX_SURFACES],
-                           "depths": list(testplate.DEPTHS), "zone_mm": testplate.ZONE,
-                           "column_mm": [2 * testplate.A, 2 * testplate.B]}}
+            "test_plate": _test_plate_defaults(ctx)}

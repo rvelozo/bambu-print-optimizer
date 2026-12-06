@@ -171,7 +171,8 @@ def measured_from_gcode(gcode: Path) -> dict:
         "feature_s": {},  # Orca reports none; the app's time model adds them
         "objects": [],
         "warning": "",
-        "tool_changes": int(totals["tool_changes"]) if "tool_changes" in totals else 0,
+        # the prime tower's count of changes: a plate without a tower has no such line (None, not 0)
+        "tool_changes": int(totals["tool_changes"]) if "tool_changes" in totals else None,
         "layers": int(totals["layers"]) if "layers" in totals else None,
     }
 

@@ -21,3 +21,64 @@ export function safeColor(c, fallback = NEUTRAL_COLOR) {
 
 // An id or index as one path segment of an API address.
 export const seg = (v) => encodeURIComponent(String(v ?? ""));
+
+// True once Quit has replaced the page: timers that are still running stop asking.
+export const appStopped = () => typeof document !== "undefined" && !!(document.body && document.body.dataset && document.body.dataset.stopped);
+
+// A run sliced without bringing its presets up to date (the slicer doesn't have them): what to
+// say next to its numbers, as plain text. "" when every preset was found.
+export function rebaseNote(run) {
+  const list = run && run.metrics && Array.isArray(run.metrics.rebase_missing) ? run.metrics.rebase_missing.filter(Boolean) : [];
+  if (!list.length) return "";
+  return `Sliced with the file's own values for: ${list.join(", ")}, because the slicer doesn't have ` +
+    `${list.length === 1 ? "that preset" : "those presets"}. The slicer's window may slice it differently.`;
+}
+
+// Runs a button's action: the button is off while it runs and on again afterwards, and a failure
+// is reported (an alert unless the caller shows it elsewhere) instead of being lost.
+export async function withButton(button, action, report = (message) => window.alert(message)) {
+  if (button) button.disabled = true;
+  try {
+    return await action();
+  } catch (e) {
+    report((e && e.message) || String(e));
+    return undefined;
+  } finally {
+    if (button) button.disabled = false;
+  }
+}
+
+// Only the newest of a view's requests may draw: next() starts one and gives its token, and the
+// answer is used only while current(token) still holds. A slow answer for the plate, layer or run that was
+// showing before is dropped instead of drawn over the one showing now.
+export function latest() {
+  let n = 0;
+  return { next: () => ++n, current: (token) => token === n };
+}
+
+// Redraws part of the page without losing the keyboard's place: the control that had focus
+// inside `container` is found again after `draw` (by its id or data-* attributes) and focused.
+export function keepFocus(container, draw) {
+  const active = document.activeElement;
+  let again = null;
+  if (active && container && container !== active && container.contains && container.contains(active)) {
+    const attrs = [...active.attributes].filter((a) => a.name === "id" || a.name.startsWith("data-"));
+    if (attrs.length) again = active.tagName.toLowerCase() + attrs.map((a) => `[${a.name}="${CSS.escape(a.value)}"]`).join("");
+  }
+  draw();
+  if (again && !container.contains(document.activeElement)) {
+    const found = container.querySelector(again);
+    if (found) found.focus({ preventScroll: true });
+  }
+}
+
+// A timer's poll that never overlaps itself: a tick is skipped while the last one is still out
+// (so a slow answer isn't asked for again and again), when `when()` is false, and after Quit.
+export function pollEvery(ms, when, poll) {
+  let out = false;
+  return setInterval(async () => {
+    if (out || appStopped() || !when()) return;
+    out = true;
+    try { await poll(); } catch (e) { /* the next tick asks again */ } finally { out = false; }
+  }, ms);
+}

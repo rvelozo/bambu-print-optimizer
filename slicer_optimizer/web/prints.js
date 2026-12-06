@@ -1,7 +1,7 @@
 // The prints tab: log what really happened (time from the printer, weight from a
 // scale, outcome, issues, test pieces) and see how the slicer's estimates compare.
 import { fmtTime } from "./charts.js";
-import { escapeHtml as esc, seg } from "./shared.js";
+import { escapeHtml as esc, seg, withButton } from "./shared.js";
 
 const ui = { data: null };
 
@@ -38,7 +38,7 @@ function start(app) {
         <fieldset><legend class="muted small">Anything wrong?</legend><div id="p-issues" class="p-issues"></div></fieldset>
         <label class="check"><input type="checkbox" id="p-test"> A test piece (adhesion test, coupon), not a real part</label>
         <label class="field">Note <textarea id="p-note" rows="2" placeholder="Front right corner lifted after layer 3"></textarea></label>
-        <button type="submit" class="primary">Log this print</button>
+        <button type="submit" class="primary" id="p-go">Log this print</button>
         <p id="p-error" class="error" role="alert"></p>
       </form>
       <div>
@@ -110,10 +110,12 @@ function renderList(app) {
         <td class="${p.outcome === "failed" ? "bad" : p.outcome === "ok" ? "good" : ""}">${{ ok: "Worked", partial: "Partly", failed: "Failed" }[p.outcome] || esc(p.outcome)}</td>
         <td>${esc(notes)}</td><td><button type="button" class="link" data-del="${esc(p.id)}">Remove</button></td></tr>`;
     }).join("") + `</table>`;
-  for (const b of box.querySelectorAll("[data-del]")) b.onclick = async () => {
+  for (const b of box.querySelectorAll("[data-del]")) b.onclick = () => {
     if (!window.confirm("Remove this print from the log?")) return;
-    ui.data = await app.api(`prints/${seg(b.dataset.del)}`, { method: "DELETE" });
-    renderCalibration(); renderList(app);
+    withButton(b, async () => {
+      ui.data = await app.api(`prints/${seg(b.dataset.del)}`, { method: "DELETE" });
+      renderCalibration(); renderList(app);
+    });
   };
 }
 
@@ -129,7 +131,8 @@ async function submit(app) {
   if (!timeText.trim() && outcome !== "failed") { err.textContent = "Add the print time from the printer (or mark the print as failed)."; return; }
   const weightText = document.getElementById("p-weight").value.trim();
   if (weightText && !(+weightText > 0)) { err.textContent = "Weight is a number of grams, like 129.5."; return; }
-  try {
+  // the button is off while this is sent: a second click can't log the same print twice
+  await withButton(document.getElementById("p-go"), async () => {
     ui.data = await app.api("prints", { method: "POST", body: {
       run_id: runId, actual_s: seconds, actual_g: weightText ? +weightText : null, outcome,
       issues: [...document.querySelectorAll("#p-issues input:checked")].map((i) => i.value),
@@ -138,9 +141,7 @@ async function submit(app) {
     } });
     document.getElementById("p-form").reset();
     renderCalibration(); renderList(app);
-  } catch (e) {
-    err.textContent = e.message;
-  }
+  }, (message) => { err.textContent = message; });
 }
 
 if (window.slicerApp) start(window.slicerApp);

@@ -1,7 +1,7 @@
 // The Optimize tab: say what should improve, the tool picks the settings, slices
 // them for real (each alone, then combinations of what helped) and recommends one.
 import { fmtTime, fmtDelta } from "./charts.js";
-import { escapeHtml as esc, seg } from "./shared.js";
+import { escapeHtml as esc, latest, pollEvery, seg, withButton } from "./shared.js";
 
 const LEVELS = [["Off", 0], ["A little", 1], ["Some", 3], ["A lot", 6]];
 const BUDGETS = [["About 10 minutes", 600], ["About 30 minutes", 1800], ["About an hour", 3600], ["About 3 hours", 10800]];
@@ -23,6 +23,8 @@ const ui = {
 };
 
 const $ = (id) => document.getElementById(id);
+// only the newest answer of each kind draws: never another plate's preview or results under this plate
+const previews = latest(), refreshes = latest();
 
 function value(goal, v) {
   if (v == null) return "–";
@@ -116,7 +118,7 @@ function start(app) {
   $("opt-maxtime").oninput = (e) => { ui.limits.max_time = e.target.value; onPriorities(app); };
   $("opt-maxgrams").oninput = (e) => { ui.limits.max_grams = e.target.value; onPriorities(app); };
   $("opt-form").addEventListener("submit", (e) => { e.preventDefault(); create(app); });
-  setInterval(() => { if (app.state.tab === "optimize") refresh(app); }, 2000);
+  pollEvery(2000, () => app.state.tab === "optimize", () => refresh(app));
 }
 
 async function render(app) {
@@ -127,9 +129,15 @@ async function render(app) {
   if (ui.plate !== app.state.plate) {
     ui.plate = app.state.plate;
     ui.selected = null;
+    ui.shown = null;
+    ui.list = [];
     ui.allowed = null;
     ui.preview = null;
+    ui.resultSig = null;
+    ui.historySig = null;
     $("opt-result").innerHTML = "";
+    $("opt-history").innerHTML = "";
+    $("opt-plan").textContent = "";
   }
   $("opt-strength-on").checked = ui.limits.strength_on;
   $("opt-strength").value = ui.limits.strength_pct;
@@ -140,9 +148,15 @@ async function render(app) {
   await refresh(app);
 }
 
+// The goals and their importance. Built again only when what they say changes (the plate's
+// current numbers); choosing a level updates the buttons in place, so keyboard focus stays on
+// the one just pressed.
 function renderGoals(app) {
   const base = baseline(app);
   const bg = base && base.goals;
+  const sig = JSON.stringify([app.state.plate, bg, ui.weights]);
+  if (sig === ui.goalsSig) return;
+  ui.goalsSig = sig;
   $("opt-goals").innerHTML = ORDER.filter((g) => ui.goals[g]).map((g) => {
     const meta = ui.goals[g];
     const unavailable = bg && bg[g] == null;
@@ -155,7 +169,8 @@ function renderGoals(app) {
   }).join("");
   for (const b of $("opt-goals").querySelectorAll("button[data-goal]")) b.onclick = () => {
     ui.weights[b.dataset.goal] = +b.dataset.w;
-    renderGoals(app);
+    for (const other of b.parentElement.querySelectorAll("button[data-goal]")) other.setAttribute("aria-checked", String(other === b));
+    ui.goalsSig = JSON.stringify([app.state.plate, bg, ui.weights]);  // what the buttons now show
     onPriorities(app);
   };
 }
@@ -181,15 +196,20 @@ function syncDefaults() {
 
 async function preview(app) {
   syncDefaults();
-  const q = new URLSearchParams({ plate: app.state.plate, weights: JSON.stringify(activeWeights()), budget_s: ui.budget_s,
+  const token = previews.next();
+  const plate = app.state.plate;
+  const q = new URLSearchParams({ plate, weights: JSON.stringify(activeWeights()), budget_s: ui.budget_s,
     limits: JSON.stringify(limitsBody()) });
   if (ui.allowed) q.set("allowed", JSON.stringify([...ui.allowed]));
+  let answer;
   try {
-    ui.preview = await app.api(`optimize/preview?${q}`);
+    answer = await app.api(`optimize/preview?${q}`);
   } catch (e) {
-    $("opt-plan").textContent = e.message;
+    if (previews.current(token) && plate === app.state.plate) $("opt-plan").textContent = e.message;
     return;
   }
+  if (!previews.current(token) || plate !== app.state.plate) return;  // a late answer: other priorities, or another plate
+  ui.preview = answer;
   const p = ui.preview;
   if (!ui.allowed) {
     ui.allowed = new Set(p.catalog.filter((k) => !k.off_by_default).map((k) => k.key));
@@ -231,6 +251,7 @@ async function create(app) {
   $("opt-error").textContent = "";
   if (!Object.keys(activeWeights()).length) { $("opt-error").textContent = "Choose at least one goal."; return; }
   if (ui.limits.max_time && parseHM(ui.limits.max_time) == null) { $("opt-error").textContent = "Write the time limit like 2h30m."; return; }
+  if (!ui.allowed) { $("opt-error").textContent = "Still working out which settings apply to this plate. Try again in a moment."; return; }
   $("opt-go").disabled = true;
   try {
     const o = await app.api("optimize", { method: "POST", body: {
@@ -265,7 +286,18 @@ const normWeights = () => Object.fromEntries(Object.keys(ui.goals).map((g) => [g
 async function rerank(app) {
   if (!ui.shown) return;
   const before = ui.shown.pick && ui.shown.pick.run_id;
-  ui.shown = await app.api(`optimize/${seg(ui.shown.id)}/priorities`, { method: "POST", body: { weights: ui.weights, limits: limitsBody() } });
+  const id = ui.shown.id;
+  let ranked;
+  try {
+    ranked = await app.api(`optimize/${seg(id)}/priorities`, { method: "POST", body: { weights: ui.weights, limits: limitsBody() } });
+  } catch (e) {
+    $("opt-error").textContent = `The results couldn't be re-ranked: ${e.message}`;
+    return;
+  }
+  if (!ui.shown || ui.shown.id !== id) return;  // another optimization is on screen by now
+  refreshes.next();  // a list asked for before this is older than what this returned
+  $("opt-error").textContent = "";
+  ui.shown = ranked;
   ui.altPick = null;
   const after = ui.shown.pick && ui.shown.pick.run_id;
   const n = ui.shown.points.length;
@@ -296,12 +328,15 @@ function loadForm(app, o) {
 }
 
 async function refresh(app) {
+  const token = refreshes.next();
+  const plate = app.state.plate;
   let data;
   try {
-    data = await app.api(`optimize?plate=${seg(app.state.plate)}`);
+    data = await app.api(`optimize?plate=${seg(plate)}`);
   } catch (e) {
     return;
   }
+  if (!refreshes.current(token) || plate !== app.state.plate) return;  // a late answer for another plate
   ui.list = data.optimizations;
   if (!ui.selected || !ui.list.find((o) => o.id === ui.selected)) ui.selected = ui.list[0]?.id || null;
   ui.shown = ui.list.find((o) => o.id === ui.selected) || null;
@@ -316,6 +351,10 @@ async function refresh(app) {
 
 function renderHistory(app) {
   const box = $("opt-history");
+  // redrawn only when what it lists changes: a poll must not take keyboard focus off its buttons
+  const sig = JSON.stringify([ui.selected, ui.list.map((o) => [o.id, o.weights, o.created, o.status, o.counts && o.counts.done])]);
+  if (sig === ui.historySig) return;
+  ui.historySig = sig;
   if (ui.list.length < 2) { box.innerHTML = ""; return; }
   box.innerHTML = `<h3>Earlier on this plate</h3><ol class="d-searches">` + ui.list.map((o) => {
     const goals = ORDER.filter((g) => o.weights[g] > 0).map((g) => ui.goals[g].want.toLowerCase()).join(", ");
@@ -352,17 +391,17 @@ function renderResult(app) {
   for (const b of box.querySelectorAll("[data-alt]")) b.onclick = () => { ui.altPick = b.dataset.alt || null; renderResult(app); };
   const shownRun = currentPick(o);
   const cmp = box.querySelector("#opt-compare"), save = box.querySelector("#opt-save");
-  if (cmp && shownRun) cmp.onclick = () => compare(app, shownRun.run_id);
-  if (save && shownRun) save.onclick = async () => {
+  if (cmp && shownRun) cmp.onclick = () => withButton(cmp, () => compare(app, shownRun.run_id));
+  if (save && shownRun) save.onclick = () => withButton(save, async () => {
     await app.poll();
     const run = app.state.runs.find((r) => r.id === shownRun.run_id) || { id: shownRun.run_id, label: shownRun.label };
     await app.saveRun(run);
-  };
-  for (const b of box.querySelectorAll("[data-act]")) b.onclick = async () => {
+  });
+  for (const b of box.querySelectorAll("[data-act]")) b.onclick = () => withButton(b, async () => {
     await app.api(`optimize/${seg(o.id)}/${seg(b.dataset.act)}`, { method: b.dataset.act === "delete" ? "DELETE" : "POST" });
     if (b.dataset.act === "delete") ui.selected = null;
-    refresh(app);
-  };
+    await refresh(app);
+  });
   onPriorities(app);
 }
 

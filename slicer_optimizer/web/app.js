@@ -2,8 +2,8 @@ import { LayerView, parseLayer } from "./layerview.js";
 import { featureColor, RAMP_CSS } from "./colors.js";
 import { layerBars, layerLines, featureBars, fmtTime, fmtDelta } from "./charts.js";
 import { enableDrop, quitApp, STALE_NOTICE } from "./opener.js";
-import { escapeHtml, safeColor, seg } from "./shared.js";
-import { nameOf, openPicker, valueText } from "./settingpicker.js";
+import { appStopped, escapeHtml, latest, pollEvery, rebaseNote, safeColor, seg, withButton } from "./shared.js";
+import { findSetting, nameOf, openPicker, valueText } from "./settingpicker.js";
 
 const $ = (id) => document.getElementById(id);
 const PID = (location.pathname.match(/^\/p\/([0-9a-f]{16})/) || [])[1];  // this project's id, from /p/<id>/
@@ -11,8 +11,10 @@ const state = {
   project: null, runs: [], plate: null, A: null, B: null, tab: "layers",
   layer: null, colorBy: "feature", showTravel: false, showSeams: false, overlay: false, fitted: null,
 };
-const analyses = new Map();
-const layerCache = new Map();
+const analyses = new Map();    // run id -> promise of its analysis: one request, shared by everything that asks
+const layerCache = new Map();  // "run id:layer" -> promise of that layer's toolpaths
+const stamps = new Map();      // run id -> what its numbers were measured from (runStamp)
+const retryAt = new Map();     // run id -> when a failed analysis request may be tried again
 const tabs = new Map();   // extra tabs registered by later phases: name -> render(state, ctx)
 const summaryHooks = [];  // extra summary stats: (state, runA, runB) -> html
 
@@ -24,7 +26,11 @@ async function api(path, opts = {}) {
   });
   const ctype = res.headers.get("Content-Type") || "";
   const data = ctype.includes("json") ? await res.json() : await res.arrayBuffer();
-  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  if (!res.ok) {
+    const err = new Error(data.error || `HTTP ${res.status}`);
+    err.status = res.status;  // 503 while the project is still opening
+    throw err;
+  }
   return data;
 }
 
@@ -63,6 +69,7 @@ function selectPlate(index) {
   renderPlates();
   renderRuns();
   refreshView();
+  refreshTryRows();
 }
 
 // The plate picture saved in the project, by plate number
@@ -84,7 +91,9 @@ function deltaSpan(v, base, fmt, unit = "") {
 
 let runsSignature = "";
 function renderRuns(force = true) {
-  const sig = JSON.stringify([state.plate, state.A, state.B, plateRuns().map((r) => [r.id, r.status, r.label, r.metrics && r.metrics.total_s, r.error, r.bambu_studio])]);
+  // everything a row shows or decides with: a change in any of it redraws the list
+  const sig = JSON.stringify([state.plate, state.A, state.B, plateRuns().map((r) => [r.id, r.kind, r.status, r.label, r.error, r.bambu_studio,
+    !!r.pinned, (r.saved_as || []).length, r.slicer_label, r.metrics && [r.metrics.total_s, r.metrics.grams, r.metrics.support_s, r.metrics.rebase_missing]])]);
   if (!force && sig === runsSignature) return;
   runsSignature = sig;
   const list = $("runs");
@@ -104,6 +113,7 @@ function renderRuns(force = true) {
       if (m.support_s > 0) numbers += `, <span class="bad">supports ${fmtTime(m.support_s)}</span>`;
       if (r.slicer_label) numbers += ` <span class="run-version" title="Sliced with ${escapeHtml(r.slicer_label)}">· ${escapeHtml(r.slicer_label)}</span>`;
     }
+    const note = r.status === "done" ? rebaseNote(r) : "";
     const status = r.status === "done" ? "" :
       r.status === "error" ? `<div class="run-status error">${escapeHtml(r.error || "failed")}</div>` :
       `<div class="run-status">${{ queued: "Waiting to slice", slicing: "Slicing…", analysing: "Reading the G-code…" }[r.status] || escapeHtml(r.status)}</div>`;
@@ -114,6 +124,7 @@ function renderRuns(force = true) {
         <button type="button" title="Compare as B" class="${r.id === state.B ? "on-b" : ""}" data-pick="B">B</button>
       </div>
       <div class="run-numbers">${numbers}</div>
+      ${note ? `<div class="run-note">${escapeHtml(note)}</div>` : ""}
       ${status}
       <div class="run-actions"></div>`;
     li.querySelector('[data-pick="A"]').onclick = () => { state.A = r.id; if (state.B === r.id) state.B = null; renderRuns(); refreshView(); };
@@ -125,7 +136,7 @@ function renderRuns(force = true) {
       if (state.B === r.id) state.B = null;
       await poll();
     }));
-    if (r.status === "error") actions.appendChild(actionButton("Try again", async () => { await api(`runs/${seg(r.id)}/retry`, { method: "POST" }); poll(); }));
+    if (r.status === "error") actions.appendChild(actionButton("Try again", async () => { await api(`runs/${seg(r.id)}/retry`, { method: "POST" }); await poll(); }));
     if (r.kind === "trial") actions.appendChild(actionButton("Remove", async () => {
       await api(`runs/${seg(r.id)}`, { method: "DELETE" });
       if (state.B === r.id) state.B = null;
@@ -141,7 +152,7 @@ function actionButton(text, fn) {
   b.type = "button";
   b.className = "link";
   b.textContent = text;
-  b.onclick = fn;
+  b.onclick = () => withButton(b, fn);  // off while it runs; a failure is said, not lost
   return b;
 }
 
@@ -179,12 +190,17 @@ async function savePrompt(r) {
 // ---- the file on disk -----------------------------------------------------------------
 
 let bannerState = "";
-function renderBanner(disk, stale) {
+let lastBanner = { disk: "same", stale: false };
+function renderBanner(disk, stale, silent = false) {
   const box = $("banner");
-  const key = `${disk}|${stale}`;
+  const key = `${disk}|${stale}|${silent}`;
   if (key === bannerState) return;
   bannerState = key;
   const rows = [];
+  if (silent) {
+    rows.push(`<div class="banner-row"><span>Slicer optimizer isn't answering: it may have been quit or restarted. What this page shows may be out of date;
+      it catches up by itself when the app is back.</span></div>`);
+  }
   if (stale) rows.push(STALE_NOTICE);
   if (disk === "changed") {
     rows.push(`<div class="banner-row"><span>${escapeHtml(state.project.name)} changed on disk since it was loaded. These results are for the earlier version.</span>
@@ -192,7 +208,7 @@ function renderBanner(disk, stale) {
   } else if (disk === "missing") {
     rows.push(`<div class="banner-row"><span>${escapeHtml(state.project.name)} was moved or deleted. Its results stay here; to slice again, open the file from its new place.</span></div>`);
   }
-  box.className = "banner" + (disk === "missing" && !stale ? " bad" : "");
+  box.className = "banner" + ((disk === "missing" && !stale) || silent ? " bad" : "");
   box.innerHTML = rows.join("");
   box.hidden = !rows.length;
   if ($("reload")) $("reload").onclick = async () => {
@@ -230,39 +246,84 @@ function renderOtherVersion(note) {
   };
 }
 
+let silentPolls = 0;  // polls in a row with no answer at all (the app quit, or the network is gone)
 async function poll() {
+  if (appStopped()) return;
   try {
     const data = await api("runs");
+    silentPolls = 0;
     state.runs = data.runs;
     state.waiting = data.waiting;
+    forgetRemeasured();
+    lastBanner = { disk: data.disk, stale: data.stale };
     renderBanner(data.disk, data.stale);
     renderOlder(data.older);
     renderOtherVersion(data.other_version);
   } catch (e) {
+    // an error the app sent (503 while a project opens, say) is an answer; only silence counts
+    if (e.status == null && ++silentPolls >= 3 && !appStopped()) renderBanner(lastBanner.disk, lastBanner.stale, true);
     return;
   }
   if (state.plate != null && !runById(state.A)) state.A = baselineRun()?.id;
   renderRuns(false);
   const a = runById(state.A), b = runById(state.B);
-  const ready = (r) => r && r.status === "done" && !analyses.has(r.id);
+  const ready = (r) => r && r.status === "done" && !analyses.has(r.id) && (retryAt.get(r.id) || 0) <= Date.now();
   if (ready(a) || ready(b)) refreshView();
   else renderSummary();
 }
 
 // ---- analysis and layers ----------------------------------------------------------
 
-async function analysisOf(run) {
-  if (!run || run.status !== "done") return null;
-  if (!analyses.has(run.id)) analyses.set(run.id, await api(`runs/${seg(run.id)}/analysis`));
+// What a run's numbers and toolpaths were measured from. When it changes the run was measured
+// again (another slicer version, a newer analysis), and what was cached for it is dropped.
+function runStamp(r) {
+  return [r.status, r.folder, r.sha, r.bambu_studio, r.started, r.metrics && r.metrics.v].join("|");
+}
+
+// A key for anything another tab caches per run: the same run measured again gets a new key.
+const runKey = (run) => (run ? `${run.id}|${stamps.get(run.id) ?? runStamp(run)}` : "");
+
+function forgetRemeasured() {
+  const live = new Set();
+  for (const r of state.runs) {
+    live.add(r.id);
+    const stamp = runStamp(r);
+    if (stamps.get(r.id) === stamp) continue;
+    if (stamps.has(r.id)) dropCached(r.id);
+    stamps.set(r.id, stamp);
+  }
+  for (const id of [...stamps.keys()]) if (!live.has(id)) { stamps.delete(id); dropCached(id); }
+}
+
+function dropCached(id) {
+  analyses.delete(id);
+  retryAt.delete(id);
+  for (const key of [...layerCache.keys()]) if (key.startsWith(`${id}:`)) layerCache.delete(key);
+}
+
+// One request per run, however many views ask while it loads. A failed request is forgotten, so
+// it can be tried again (the poll waits a little before it does).
+function analysisOf(run) {
+  if (!run || run.status !== "done") return Promise.resolve(null);
+  if (!analyses.has(run.id)) {
+    const id = run.id;
+    const p = api(`runs/${seg(id)}/analysis`);
+    analyses.set(id, p);
+    p.catch(() => { if (analyses.get(id) === p) { analyses.delete(id); retryAt.set(id, Date.now() + 10000); } });
+  }
   return analyses.get(run.id);
 }
 
-async function layerOf(run, index) {
+function layerOf(run, index) {
   const key = `${run.id}:${index}`;
   if (!layerCache.has(key)) {
     if (layerCache.size > 40) layerCache.delete(layerCache.keys().next().value);
-    const an = await analysisOf(run);
-    layerCache.set(key, parseLayer(await api(`runs/${seg(run.id)}/layer/${seg(index)}`), (an && an.ext_fields || []).length || undefined));
+    const p = (async () => {
+      const an = await analysisOf(run);
+      return parseLayer(await api(`runs/${seg(run.id)}/layer/${seg(index)}`), ((an && an.ext_fields) || []).length || undefined);
+    })();
+    layerCache.set(key, p);
+    p.catch(() => { if (layerCache.get(key) === p) layerCache.delete(key); });
   }
   return layerCache.get(key);
 }
@@ -298,19 +359,53 @@ function renderSummary() {
   if (ma.flow_cap) html += stat(`Time near the ${escapeHtml(ma.flow_cap)} mm³/s cap`, fmtTime(ma.near_cap_s), mb && d(ma.near_cap_s, mb.near_cap_s, fmtDelta));
   if (mb) html += stat("B", fmtTime(mb.total_s), null, "b");
   for (const hook of summaryHooks) html += hook(state, a, b) || "";
+  // sliced without bringing a preset up to date: said next to the numbers it concerns
+  const notes = [["A", rebaseNote(a)], ["B", mb ? rebaseNote(b) : ""]].filter(([, text]) => text);
+  for (const [which, text] of notes) html += `<p class="summary-note">${notes.length > 1 || which === "B" ? `${which}: ` : ""}${escapeHtml(text)}</p>`;
   box.innerHTML = html;
 }
 
+// Why a view has nothing to draw for run A, as a line of markup
+function emptyNote(a) {
+  const plate = state.project && state.project.plates.find((p) => p.index === state.plate);
+  if (plate && !plate.objects.length) return `<p class="muted">Plate ${escapeHtml(plate.index)} is empty: nothing to show.</p>`;
+  if (a && a.status === "error") return `<p class="muted">Nothing to show: this plate couldn't be sliced.</p>`;
+  if (a && a.status === "done") return `<p class="muted">This run's toolpaths aren't loaded.</p>`;
+  return `<p class="muted">Appears when this plate has been sliced.</p>`;
+}
+
+function showViewError(message) {
+  const p = $("view-error");
+  if (p) { p.textContent = message || ""; p.hidden = !message; }
+}
+
+// Draws the open tab for runs A and B. Only the newest call draws: when the plate, the layer or
+// a run changes while an analysis or a layer is still loading, the earlier call's answer is late
+// and is dropped, so the page never shows one plate's toolpaths under another's name.
+const viewRequests = latest();
 async function refreshView() {
+  const token = viewRequests.next();
+  const current = () => viewRequests.current(token);
   renderSummary();
   const a = runById(state.A), b = runById(state.B);
-  const [aa, ab] = await Promise.all([analysisOf(a), analysisOf(b)]);
+  let aa = null, ab = null, failed = "";
+  try {
+    [aa, ab] = await Promise.all([analysisOf(a), analysisOf(b)]);
+  } catch (e) {
+    failed = `The toolpaths of this run couldn't be read: ${e.message}. It is tried again by itself.`;
+  }
+  if (!current()) return;
+  showViewError(failed);
   const tab = state.tab;
-  if (tab === "layers") await renderLayers(a, b, aa, ab);
-  else if (tab === "time") renderTime(aa, ab);
-  else if (tab === "flow") renderFlow(aa, ab);
-  else if (tab === "features") renderFeatures(a, aa, ab);
-  else if (tabs.has(tab)) tabs.get(tab)(state, { api, runById, analysisOf, layerOf, plateRuns, baselineRun, refreshView, poll });
+  try {
+    if (tab === "layers") await renderLayers(a, b, aa, ab, current);
+    else if (tab === "time") renderTime(a, aa, ab);
+    else if (tab === "flow") renderFlow(a, aa, ab);
+    else if (tab === "features") renderFeatures(a, aa, ab);
+    else if (tabs.has(tab)) await tabs.get(tab)();
+  } catch (e) {
+    if (current()) showViewError(`This view couldn't be drawn: ${e.message}`);
+  }
 }
 
 function firstPrintedLayer(an) {
@@ -318,13 +413,24 @@ function firstPrintedLayer(an) {
   return i < 0 ? 0 : i;
 }
 
-async function renderLayers(a, b, aa, ab) {
+async function renderLayers(a, b, aa, ab, current = () => true) {
   const single = !ab || state.overlay;
   $("canvases").classList.toggle("single", single);
   $("pane-b").hidden = single;
-  if (!aa) { view.set({}); $("legend").innerHTML = ""; return; }
-  const n = aa.layers.length;
   const slider = $("layer");
+  slider.disabled = !aa;
+  if (!aa) {
+    // nothing sliced to show (yet): no toolpaths, and no layer, caption or legend left from before
+    view.set({});
+    slider.max = "0";
+    slider.value = "0";
+    $("layer-out").textContent = "";
+    $("cap-a").textContent = "";
+    $("cap-b").textContent = "";
+    $("legend").innerHTML = emptyNote(a);
+    return;
+  }
+  const n = aa.layers.length;
   slider.max = String(Math.max(0, n - 1));
   if (state.layer == null || state.layer >= n) state.layer = firstPrintedLayer(aa);
   slider.value = String(state.layer);
@@ -332,10 +438,12 @@ async function renderLayers(a, b, aa, ab) {
   const lb = ab && ab.layers[state.layer];
   $("layer-out").textContent = state.layer === 0 ? "Start G-code" : `Layer ${state.layer} of ${n - 1}, z ${la.z.toFixed(2)} mm`;
   const [da, db] = await Promise.all([layerOf(a, state.layer), lb ? layerOf(b, state.layer) : null]);
+  if (!current()) return;  // another layer, run or plate was asked for while this one loaded
   const fitKey = `${a.id}|${single ? "1" : "2"}`;
   if (state.fitted !== fitKey) {
     const bb = ab ? [Math.min(aa.bbox[0], ab.bbox[0]), Math.min(aa.bbox[1], ab.bbox[1]), Math.max(aa.bbox[2], ab.bbox[2]), Math.max(aa.bbox[3], ab.bbox[3])] : aa.bbox;
     await new Promise(requestAnimationFrame);  // let the panes take their new size first
+    if (!current()) return;
     view.fit(bb);
     state.fitted = fitKey;
   }
@@ -393,8 +501,8 @@ function layerTip(aa, ab, i) {
     (lb ? `, B ${fmtTime(lb.time_s)} (${fmtDelta(lb.time_s - l.time_s)})` : "") + `<br><span class="muted">${top}</span>`;
 }
 
-function renderTime(aa, ab) {
-  if (!aa) return;
+function renderTime(a, aa, ab) {
+  if (!aa) { $("time-chart").innerHTML = emptyNote(a); $("time-slowest").innerHTML = ""; return; }
   const n = aa.layers.length;
   layerBars($("time-chart"), {
     a: aa.layers.map((l) => l.time_s), b: ab ? Array.from({ length: n }, (_, i) => ab.layers[i]?.time_s || 0) : null,
@@ -411,8 +519,8 @@ function renderTime(aa, ab) {
   for (const btn of $("time-slowest").querySelectorAll("[data-layer]")) btn.onclick = () => { state.layer = +btn.dataset.layer; switchTab("layers"); };
 }
 
-function renderFlow(aa, ab) {
-  if (!aa) return;
+function renderFlow(a, aa, ab) {
+  if (!aa) { $("flow-chart").innerHTML = emptyNote(a); $("flow-notes").innerHTML = ""; return; }
   const n = aa.layers.length;
   const series = [
     { values: aa.layers.map((l) => l.p95_flow), color: "var(--a)", label: "A p95" },
@@ -442,7 +550,7 @@ function renderFlow(aa, ab) {
 }
 
 function renderFeatures(a, aa, ab) {
-  if (!aa) return;
+  if (!aa) { $("feature-chart").innerHTML = emptyNote(a); $("feature-check").innerHTML = ""; return; }
   const fa = aa.time_by_feature, fb = ab ? ab.time_by_feature : {};
   const names = Object.keys(fa).filter((k) => k !== "Travel" && fa[k] > 0.5);
   for (const k of Object.keys(fb)) if (!names.includes(k) && k !== "Travel" && fb[k] > 0.5) names.push(k);
@@ -475,7 +583,8 @@ function switchTab(tab) {
   refreshView();
 }
 
-export function registerTab(name, label, render, { first = false } = {}) {
+// A tab from another module. It goes last, first, or right after the tab named in `after`.
+export function registerTab(name, label, render, { first = false, after = null } = {}) {
   tabs.set(name, render);
   const b = document.createElement("button");
   b.setAttribute("role", "tab");
@@ -484,7 +593,8 @@ export function registerTab(name, label, render, { first = false } = {}) {
   b.setAttribute("aria-selected", "false");
   b.onclick = () => switchTab(name);
   const nav = document.querySelector(".tabs");
-  if (first) nav.prepend(b); else nav.appendChild(b);
+  const anchor = after ? nav.querySelector(`[data-tab="${CSS.escape(after)}"]`) : null;
+  if (anchor) anchor.after(b); else if (first) nav.prepend(b); else nav.appendChild(b);
   const section = document.createElement("section");
   section.id = `tab-${name}`;
   section.className = "tab";
@@ -519,10 +629,33 @@ document.addEventListener("keydown", (e) => {
 
 let settingsData = null;
 async function loadSettings() {
-  if (!settingsData || settingsData.plate !== state.plate) {
-    settingsData = { ...(await api(`settings?plate=${state.plate}`)), plate: state.plate };
+  const plate = state.plate;
+  if (!settingsData || settingsData.plate !== plate) {
+    settingsData = { ...(await api(`settings?plate=${seg(plate)}`)), plate };
   }
   return settingsData;
+}
+
+// The rows show each setting's value "now": that is the plate's. When the plate changes, every
+// chosen setting is looked up again on the new plate (what was typed stays); one the new plate
+// doesn't have is cleared.
+async function refreshTryRows() {
+  const rows = [...$("try-rows").children].filter((row) => row.dataset.key);
+  if (!rows.length) return;
+  const plate = state.plate;
+  let data;
+  try { data = await loadSettings(); } catch (e) { return; }
+  if (plate !== state.plate) return;  // the plate changed again while this loaded
+  for (const row of rows) {
+    const s = findSetting(data, row.dataset.key);
+    const typed = row.querySelector(".v").value;
+    if (!s) { row.remove(); continue; }
+    setRowSetting(row, s);
+    const field = row.querySelector(".v");
+    if (field.tagName === "INPUT") field.value = typed;
+    else if ([...field.options].some((o) => o.value === typed)) field.value = typed;
+  }
+  if (!$("try-rows").children.length) addTryRow();
 }
 
 function sourceText(src) {
@@ -603,9 +736,24 @@ $("try-form").addEventListener("submit", async (e) => {
 
 // ---- start --------------------------------------------------------------------------
 
+// While the app is still reading the file it answers 503: wait for it instead of giving up.
+async function loadProject() {
+  const until = Date.now() + 180000;
+  for (;;) {
+    try {
+      return await api("project");
+    } catch (e) {
+      if (e.status !== 503 || Date.now() > until) throw e;
+      $("project-name").textContent = "Opening the project";
+      $("project-meta").textContent = "Reading the file. A large model takes a moment.";
+      await new Promise((resolve) => setTimeout(resolve, 700));
+    }
+  }
+}
+
 async function start() {
   if (!PID) { location.replace("/"); return; }
-  state.project = await api("project");
+  state.project = await loadProject();
   $("project-name").textContent = state.project.name;
   const sl = state.project.slicer || { name: "Bambu Studio", version: state.project.bambu_studio, installed: true };
   const saved = (state.project.application || "").replace(/[-_]/g, " ") || `version ${state.project.studio_version}`;
@@ -617,8 +765,8 @@ async function start() {
   addTryRow();
   await poll();
   selectPlate(state.project.plates[0].index);
-  setInterval(poll, 2000);
-  window.slicerApp = { state, api, registerTab, refreshView, runById, analysisOf, layerOf, switchTab, poll, saveRun, renderRuns, summaryHooks, thumbnailUrl };
+  pollEvery(2000, () => true, poll);
+  window.slicerApp = { state, api, registerTab, refreshView, runById, runKey, analysisOf, layerOf, switchTab, poll, saveRun, renderRuns, summaryHooks, thumbnailUrl };
   window.dispatchEvent(new CustomEvent("slicer:ready", { detail: window.slicerApp }));
 }
 

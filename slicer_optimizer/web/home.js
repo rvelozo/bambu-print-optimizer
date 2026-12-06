@@ -1,5 +1,5 @@
 import { call, enableDrop, openPath, pickProject, projectUrl, quitApp, STALE_NOTICE, tildePath } from "./opener.js";
-import { escapeHtml, seg } from "./shared.js";
+import { appStopped, escapeHtml, pollEvery, seg } from "./shared.js";
 
 const $ = (id) => document.getElementById(id);
 let data = { projects: [], waiting: 0, home: "" };
@@ -64,10 +64,14 @@ function render() {
   }
 }
 
+let silent = 0;  // refreshes in a row with no answer at all
 async function refresh() {
+  if (appStopped()) return;
   try {
     data = await call("projects");
+    silent = 0;
   } catch (e) {
+    if (e.status == null && ++silent >= 3 && !appStopped()) renderBanner(true);
     return;
   }
   const found = (data.slicers || []).filter((x) => x.installed);
@@ -79,12 +83,18 @@ async function refresh() {
   render();
 }
 
-function renderBanner() {
+let bannerKey = "";
+function renderBanner(unanswered = false) {
   const box = $("banner");
-  if (box.hidden === !data.stale) return;
-  box.innerHTML = data.stale ? STALE_NOTICE : "";
-  box.hidden = !data.stale;
-  if (data.stale) $("stale-quit").onclick = () => quitApp(data.waiting);
+  const key = `${!!data.stale}|${unanswered}`;
+  if (key === bannerKey) return;
+  bannerKey = key;
+  const quiet = unanswered ? `<div class="banner-row"><span>Slicer optimizer isn't answering: it may have been quit or restarted.
+    This page catches up by itself when the app is back.</span></div>` : "";
+  box.innerHTML = quiet + (data.stale ? STALE_NOTICE : "");
+  box.className = "banner" + (unanswered ? " bad" : "");
+  box.hidden = !data.stale && !unanswered;
+  if ($("stale-quit")) $("stale-quit").onclick = () => quitApp(data.waiting);
 }
 
 $("pick").onclick = async () => {
@@ -103,4 +113,4 @@ $("path-form").addEventListener("submit", async (e) => {
 $("quit").onclick = () => quitApp(data.waiting);
 enableDrop(showError);
 refresh();
-setInterval(refresh, 3000);
+pollEvery(3000, () => true, refresh);

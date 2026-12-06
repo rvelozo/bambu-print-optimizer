@@ -2,15 +2,16 @@
 // what can be changed to spend less of it (measured by real slices), and a recommendation
 // limited to what test prints on this printer have shown to look right.
 import { fmtTime, fmtDelta } from "./charts.js";
-import { escapeHtml as esc, safeColor, seg } from "./shared.js";
+import { escapeHtml as esc, keepFocus, latest, pollEvery, rebaseNote, safeColor, seg, withButton } from "./shared.js";
 
 const DEPTH = "mmu_segmented_region_max_width", CORE = "@base_filament", PRIME = "prime_volume";
 const INTERLOCK = "mmu_segmented_region_interlocking_depth", WALLS = "wipe_tower_wall_type", TOWER = "enable_prime_tower";
 const ORDER = [DEPTH, CORE, PRIME, WALLS, TOWER, INTERLOCK];
 const LIGHT_PLATE = "#8f949b";  // lines in their filament's color: black filament needs a light plate
 
-const ui = { plate: null, data: null, cal: null, include: new Set(), sigs: {}, an: null, msg: "", busy: false, tipId: 0 };
+const ui = { plate: null, data: null, cal: null, include: new Set(), sigs: {}, an: null, msg: "", error: "", busy: false, moreOpen: false, tipId: 0 };
 const $ = (id) => document.getElementById(id);
+const requests = latest();  // only the newest refresh draws: never another plate's numbers under this plate
 
 // ---- words, with an explanation on hover and on keyboard focus ------------------------------
 
@@ -78,7 +79,10 @@ const usable = (r) => r && r.status === "done" && r.metrics;
 
 function start(app) {
   if (filaments(app).length < 2) return;  // one filament: nothing to color
-  const section = app.registerTab("colors", "Colors", () => render(app), { first: true });
+  // Bambu Studio projects open on the Overview and have Colors after "Where the time goes";
+  // the others (Snapmaker Orca) open on Colors, so there it comes first.
+  const opensHere = !document.querySelector('.tabs [data-tab="overview"]');
+  const section = app.registerTab("colors", "Colors", () => render(app), opensHere ? { first: true } : { after: "features" });
   section.innerHTML = `
     <div class="mc">
       <div id="mc-state" role="status"></div>
@@ -99,9 +103,8 @@ function start(app) {
       <details class="mc-words"><summary>Words used here</summary><dl id="mc-words"></dl></details>
     </div>`;
   $("mc-words").innerHTML = Object.entries(WORDS).map(([w, t]) => `<dt>${esc(w[0].toUpperCase() + w.slice(1))}</dt><dd>${esc(t)}</dd>`).join("");
-  // Bambu Studio projects open on the Overview; the others (Snapmaker Orca) on Colors
-  if (!document.querySelector('.tabs [data-tab="overview"]')) app.switchTab("colors");
-  setInterval(() => { if (app.state.tab === "colors" && !document.hidden) refresh(app); }, 2000);
+  if (opensHere) app.switchTab("colors");
+  pollEvery(2000, () => app.state.tab === "colors" && !document.hidden, () => refresh(app));
   // Escape closes an explanation opened by keyboard focus
   section.addEventListener("keydown", (e) => { if (e.key === "Escape" && e.target.classList.contains("term")) e.target.blur(); });
 }
@@ -114,6 +117,8 @@ async function render(app) {
     ui.sigs = {};
     ui.an = null;
     ui.msg = "";
+    ui.error = "";
+    ui.moreOpen = false;
     ui.formSig = null;
     ui.formDirty = false;
     $("mc-make").innerHTML = "";
@@ -122,20 +127,30 @@ async function render(app) {
   await refresh(app);
 }
 
+// Asks the app for the plate's colors, its test records and its baseline's analysis, then draws.
+// Only the newest refresh draws, and only for the plate that is still showing: an answer (or an
+// analysis) that arrives after the plate changed is dropped, not drawn over the new plate.
 async function refresh(app) {
+  const token = requests.next();
   const plate = app.state.plate;
+  const fresh = () => requests.current(token) && plate === app.state.plate;
+  let data, cal;
   try {
     const q = new URLSearchParams({ plate, include: [...ui.include].join(",") });
-    const [data, cal] = await Promise.all([app.api(`colors?${q}`), app.api(`calibration?plate=${seg(plate)}`)]);
-    if (plate !== app.state.plate) return;  // the plate changed while loading
-    ui.data = data;
-    ui.cal = cal;
+    [data, cal] = await Promise.all([app.api(`colors?${q}`), app.api(`calibration?plate=${seg(plate)}`)]);
   } catch (e) {
-    $("mc-state").innerHTML = `<p class="error">${esc(e.message)}</p>`;
+    if (fresh()) { ui.error = e.message; drawState(app); }
     return;
   }
+  if (!fresh()) return;
+  ui.error = "";
+  ui.data = data;
+  ui.cal = cal;
   const base = baseline(app);
-  ui.an = usable(base) ? await app.analysisOf(base) : null;
+  let an = null;
+  try { an = usable(base) ? await app.analysisOf(base) : null; } catch (e) { /* the page says so above the tabs */ }
+  if (!fresh()) return;
+  ui.an = an;
   draw(app);
 }
 
@@ -143,36 +158,38 @@ async function refresh(app) {
 function once(region, sig, fn) {
   if (ui.sigs[region] === sig) return false;
   ui.sigs[region] = sig;
-  const active = document.activeElement;
-  let again = null;
-  if (active && active !== document.body && active.closest(".mc")) {
-    const attrs = [...active.attributes].filter((a) => a.name === "id" || a.name.startsWith("data-"));
-    again = attrs.length ? active.tagName.toLowerCase() + attrs.map((a) => `[${a.name}="${CSS.escape(a.value)}"]`).join("") : null;
-  }
-  fn();
-  if (again && !document.activeElement?.closest(".mc")) {
-    const el = document.querySelector(`.mc ${again}`);
-    if (el) el.focus({ preventScroll: true });
-  }
+  keepFocus(document.querySelector(".mc"), fn);
   return true;
 }
 
-function draw(app) {
-  const d = ui.data;
+// The line at the top of the tab: what it is waiting for, or what went wrong. A request that
+// failed is part of it, so the next good answer takes the message away again.
+// Returns whether the plate prints with one filament (then the rest of the tab is hidden).
+function drawState(app) {
+  const d = ui.data || {};
   const base = baseline(app);
   const paint = d.paint || {};
   const pr = paint.result;
   const painted = pr ? pr.by_filament.length : 0;
   const used = ui.an && ui.an.filaments ? ui.an.filaments.by_filament.filter((f) => f.grams > 0.005).length : 0;
   let state = "";
-  if (paint.status === "reading") state = `<p class="muted">Reading the model's paint…</p>`;
-  else if (paint.status === "error") state = `<p class="error">${esc(paint.error)}</p>`;
-  if (!base) state += `<p class="muted">This plate is empty in the project: nothing to color.</p>`;
-  else if (base.status === "error") state += `<p class="error">Plate ${esc(base.plate)} couldn't be sliced: ${esc(base.error || "")}</p>`;
-  else if (!usable(base)) state += `<p class="muted">Slicing the plate with its current settings. Where the plastic goes appears when it's done.</p>`;
-  const single = pr && painted < 2 && ui.an && used < 2;
+  if (ui.error) state = `<p class="error">The app didn't answer (${esc(ui.error)}). What's below may be out of date; it is asked again by itself.</p>`;
+  if (paint.status === "reading") state += `<p class="muted">Reading the model's paint…</p>`;
+  else if (paint.status === "error") state += `<p class="error">${esc(paint.error)}</p>`;
+  if (ui.data) {
+    if (!base) state += `<p class="muted">This plate is empty in the project: nothing to color.</p>`;
+    else if (base.status === "error") state += `<p class="error">Plate ${esc(base.plate)} couldn't be sliced: ${esc(base.error || "the slicer gave no reason")}</p>`;
+    else if (!usable(base)) state += `<p class="muted">Slicing the plate with its current settings. Where the plastic goes appears when it's done.</p>`;
+  }
+  const single = !!(pr && painted < 2 && ui.an && used < 2);
   if (single) state = `<p>This plate prints with one filament, so there's nothing to change here. The Colors tab is for plates painted in several filaments.</p>`;
   once("state", state, () => { $("mc-state").innerHTML = state; });
+  return single;
+}
+
+function draw(app) {
+  const base = baseline(app);
+  const single = drawState(app);
   for (const id of ["mc-plastic", "mc-adjust", "mc-measure", "mc-tests"]) $(id).hidden = !!single;
   if (single) return;
   drawPlastic(app, base);
@@ -183,45 +200,78 @@ function draw(app) {
 
 // ---- 1. where the plastic goes --------------------------------------------------------------
 
+// How the counted grams compare with the slicer's own figure for each filament: said only as
+// far as it was checked. Within 0.02 g counts as the same.
+function slicerCheck(byFilament) {
+  const used = byFilament.filter((x) => x.grams > 0.005);
+  const off = used.filter((x) => x.slicer_g != null && Math.abs(x.grams - x.slicer_g) > 0.02);
+  const unknown = used.filter((x) => x.slicer_g == null);
+  if (off.length) {
+    return `They differ from the slicer's own figures: ${off.map((x) => `filament ${esc(x.slot)} by ${signed(x.grams - x.slicer_g, " g")}`).join(", ")}.`;
+  }
+  if (unknown.length) {
+    return unknown.length === used.length ? "The slicer gave no figure per filament to check them against."
+      : `The slicer gave no figure to check filament ${unknown.map((x) => esc(x.slot)).join(", ")} against; the others match its own.`;
+  }
+  return "Each filament's total matches the slicer's own figure.";
+}
+
 function drawPlastic(app, base) {
   const an = ui.an, pr = ui.data.paint && ui.data.paint.result;
-  const sig = JSON.stringify([base && base.id, base && base.status, !!an, pr && pr.version]);
+  const sig = JSON.stringify([base && base.id, base && base.status, base && app.runKey(base), !!an, pr && pr.version]);
   once("plastic", sig, () => {
     const box = $("mc-plastic");
-    if (!an || !an.filaments) { box.innerHTML = `<h2 id="mc-plastic-h">Where the plastic goes</h2><p class="muted">Waiting for the plate's current settings to be sliced.</p>`; return; }
+    if (!an || !an.filaments) {
+      // nothing counted to show: say why, not that it is on its way when it isn't
+      const why = !base ? "This plate is empty: there is no plastic to count."
+        : base.status === "error" ? "Nothing to show: the plate couldn't be sliced with its current settings."
+        : "Waiting for the plate's current settings to be sliced.";
+      box.innerHTML = `<h2 id="mc-plastic-h">Where the plastic goes</h2><p class="muted">${why}</p>`;
+      return;
+    }
     const m = base.metrics, f = an.filaments;
     const share = Object.fromEntries(((pr && pr.by_filament) || []).map((x) => [x.slot, x.share]));
     const coreSlot = ui.data.context && ui.data.context.base;
     const max = Math.max(...f.by_filament.map((x) => x.grams), 0.001);
+    const purged = f.by_filament.some((x) => (x.flush_g || 0) > 0.005) || (f.flush_g || 0) > 0.005;
     const rows = f.by_filament.filter((x) => x.grams > 0.005 || share[x.slot]).map((x) => {
-      const w = (g) => `${(100 * g) / max}%`;
-      const label = `In the part ${g2(x.part_g)}, on the prime tower ${g2(x.tower_g)}` + (x.support_g > 0.005 ? `, supports ${g2(x.support_g)}` : "");
+      const w = (g) => `${(100 * (g || 0)) / max}%`;
+      const flush = x.flush_g || 0;
+      const label = `In the part ${g2(x.part_g)}, on the prime tower ${g2(x.tower_g)}` + (flush > 0.005 ? `, purged between colors ${g2(flush)}` : "") +
+        (x.support_g > 0.005 ? `, supports ${g2(x.support_g)}` : "");
+      const colour = safeColor(x.colour);
       return `<tr>
         <td class="mc-fname">${filamentLabel(app, x.slot)}${x.slot === coreSlot ? ` <span class="tag" title="The objects on this plate are made of this filament">core</span>` : ""}</td>
         <td class="mc-barcell"><div class="mc-bar" role="img" aria-label="${esc(label)}" title="${esc(label)}">
-          <span class="mc-seg part" style="width:${w(x.part_g)};--c:${safeColor(x.colour)}"></span>
-          <span class="mc-seg tower" style="width:${w(x.tower_g)};--c:${safeColor(x.colour)}"></span>
-          <span class="mc-seg support" style="width:${w(x.support_g + (x.other_g || 0))};--c:${safeColor(x.colour)}"></span></div>
-          <div class="mc-barnums">${g2(x.part_g)} in the part · ${g2(x.tower_g)} on the tower${x.support_g > 0.005 ? ` · ${g2(x.support_g)} supports` : ""}</div></td>
+          <span class="mc-seg part" style="width:${w(x.part_g)};--c:${colour}"></span>
+          <span class="mc-seg tower" style="width:${w(x.tower_g)};--c:${colour}"></span>
+          ${flush > 0.005 ? `<span class="mc-seg flush" style="width:${w(flush)};--c:${colour}"></span>` : ""}
+          <span class="mc-seg support" style="width:${w((x.support_g || 0) + (x.other_g || 0))};--c:${colour}"></span></div>
+          <div class="mc-barnums">${g2(x.part_g)} in the part · ${g2(x.tower_g)} on the tower${flush > 0.005 ? ` · ${g2(flush)} purged` : ""}${x.support_g > 0.005 ? ` · ${g2(x.support_g)} supports` : ""}</div></td>
         <td><strong>${g2(x.grams)}</strong></td>
         <td>${share[x.slot] != null ? `${Math.round(100 * share[x.slot])}%` : "–"}</td>
         <td title="Layers ${esc(x.first_layer)}–${esc(x.last_layer)}">${esc(x.layers)}</td></tr>`;
     }).join("");
     const tower = f.tower_g || 0;
+    const note = rebaseNote(base);
     box.innerHTML = `<h2 id="mc-plastic-h">Where the plastic goes</h2>
       <div class="opt-stats">
-        ${stat(`${cap("tool change")}s`, (m.tool_changes ?? f.tool_changes).toLocaleString())}
+        ${stat(`${cap("tool change")}s`, (m.tool_changes ?? f.tool_changes ?? 0).toLocaleString())}
         ${stat("In the part", `${g2(f.part_g)} <span class="muted small">${pct(f.part_g, m.grams)}</span>`)}
         ${stat("On the prime tower", `${g2(tower)} <span class="muted small">${pct(tower, m.grams)}</span>`)}
+        ${(f.flush_g || 0) > 0.005 ? stat("Purged between colors", `${g2(f.flush_g)} <span class="muted small">${pct(f.flush_g, m.grams)}</span>`) : ""}
         ${f.support_g > 0.005 ? stat("Supports", `${g2(f.support_g)} <span class="muted small">${pct(f.support_g, m.grams)}</span>`) : ""}
       </div>
+      ${note ? `<p class="muted small">${esc(note)}</p>` : ""}
       <p class="mc-lead">Each ${term("tool change")} first pushes the new filament through the ${term("prime tower")}, so the more often colors
-        alternate, the more plastic goes there instead of into the part. The surface column is each filament's share of the painted surface.</p>
+        alternate, the more plastic goes there instead of into the part.${purged ? " Plastic purged between colors is what the printer pushes out to clear the last color before the new one prints." : ""}
+        The surface column is each filament's share of the painted surface.</p>
       <div class="chart"><table class="table mc-fil">
-        <tr><th>Filament</th><th class="mc-barcell"><span class="mc-key part"></span>part <span class="mc-key tower"></span>prime tower <span class="mc-key support"></span>supports</th>
+        <tr><th>Filament</th><th class="mc-barcell"><span class="mc-key part"></span>part <span class="mc-key tower"></span>prime tower${
+          purged ? ` <span class="mc-key flush"></span>purged` : ""} <span class="mc-key support"></span>supports</th>
           <th>Total</th><th title="Share of the model's painted surface">Surface</th><th title="Layers the filament prints on">Layers</th></tr>
         ${rows}</table></div>
-      <p class="muted small">Grams counted from the toolpaths (volume × the filament's density); their totals match the slicer's own per-filament figures.</p>`;
+      <p class="muted small">Grams counted from the toolpaths (volume × the filament's density)${purged ? "; the plastic purged between colors is counted apart" : ""}. ${slicerCheck(f.by_filament)}</p>`;
   });
 }
 
@@ -257,9 +307,11 @@ function drawAdjust(app, base) {
       <p class="mc-lead">Each adjustment below is measured by slicing this plate with it, on its own. Values marked "needs a test print"
         are measured and shown, but kept out of the recommendation until a test print shows they look right.</p>
       <div class="mc-cards">${main.map((k) => card(app, k, base)).join("")}</div>
-      <details class="mc-more" ${extra.some((k) => ui.include.has(k)) ? "open" : ""}>
+      <details class="mc-more" id="mc-more" ${ui.moreOpen || extra.some((k) => ui.include.has(k)) ? "open" : ""}>
         <summary>More adjustments, measured only if you ask (${extra.length})</summary>
         <div class="mc-cards">${extra.map((k) => card(app, k, base)).join("")}</div></details>`;
+    // opened by hand, it stays open when a finished slice redraws this part
+    $("mc-more").ontoggle = () => { ui.moreOpen = $("mc-more").open; };
     for (const cb of box.querySelectorAll("input[data-include]")) cb.onchange = () => {
       cb.checked ? ui.include.add(cb.dataset.include) : ui.include.delete(cb.dataset.include);
       ui.sigs = {};
@@ -452,12 +504,20 @@ function wallsSvg(core) {
 
 // The real layer, as sliced now and with a color depth: drawn by filament color.
 async function drawThumbs(app, base) {
+  try {
+    await paintThumbs(app, base);
+  } catch (e) {
+    // the pictures stay blank; the numbers beside them don't depend on them
+  }
+}
+
+async function paintThumbs(app, base) {
   const box = document.querySelector("[data-thumbs]");
   if (!box || !ui.an) return;
   const run = app.runById(box.dataset.thumbs);
   if (!usable(run) || !usable(base)) return;
-  const ab = await app.analysisOf(run);
   const an = ui.an;
+  const ab = await app.analysisOf(run);
   // the layer printing the most filaments, nearest the middle of the model
   let best = 1, score = -1;
   const mid = an.layers.length / 2;
@@ -468,6 +528,7 @@ async function drawThumbs(app, base) {
   }
   ui.thumbLayer = best;
   const [la, lb] = await Promise.all([app.layerOf(base, best), app.layerOf(run, best)]);
+  if (!box.isConnected) return;  // this part was redrawn while the layers loaded: the new one paints its own
   const canv = box.querySelectorAll("canvas");
   const bb = partBox([[la, an], [lb, ab]]) || an.layers[best].bbox || an.bbox;
   paintLayer(canv[0], la, bb, an);
@@ -526,7 +587,12 @@ function drawMeasure(app, base) {
     let html = "";
     if (!plan) {
       const p = d.preview || {};
-      const plan_ = !p.ready ? esc(p.message || "") :
+      // why nothing can be measured yet, in the plate's own terms: an empty plate or a failed
+      // slice isn't "still being sliced"
+      const waiting = !base ? "This plate is empty: there is nothing to measure."
+        : base.status === "error" ? "The plate couldn't be sliced with its current settings, so there is nothing to compare an adjustment with. Use Try again in the Runs list."
+        : esc(p.message || "");
+      const plan_ = !p.ready ? waiting :
         p.candidates ? `It will slice this plate ${Number(p.candidates)} times, one adjustment value at a time, then once or twice more with the best values together` +
           (p.per_slice_s ? `: about ${fmtTime(p.per_slice_s)} per ${term("slice")}, ${fmtTime(p.estimate_s)} at most in all` : "") +
           `. Slices it has already made cost nothing, and it carries on in the background.`
@@ -545,12 +611,12 @@ function drawMeasure(app, base) {
       if (a === "delete" && !window.confirm("Delete this measuring plan? Its slices stay in the cache, so measuring again is quick.")) return;
       act(app, a === "delete" ? `colors/${seg(plan.id)}` : `colors/${seg(plan.id)}/${seg(a)}`, a === "delete" ? "DELETE" : "POST");
     };
-    for (const b of box.querySelectorAll("[data-compare]")) b.onclick = () => compare(app, b.dataset.compare);
-    for (const b of box.querySelectorAll("[data-save]")) b.onclick = async () => {
+    for (const b of box.querySelectorAll("[data-compare]")) b.onclick = () => withButton(b, () => compare(app, b.dataset.compare));
+    for (const b of box.querySelectorAll("[data-save]")) b.onclick = () => withButton(b, async () => {
       await app.poll();
       const run = app.runById(b.dataset.save);
       if (run) await app.saveRun(run);
-    };
+    });
     for (const b of box.querySelectorAll("[data-goto]")) b.onclick = () => {
       $("mc-tests").scrollIntoView({ behavior: "smooth", block: "start" });
       const first = $("mc-make").querySelector("select, input, button");
@@ -562,6 +628,7 @@ function drawMeasure(app, base) {
 async function act(app, path, method, body) {
   ui.busy = true;
   ui.msg = "";
+  if (ui.data) drawMeasure(app, baseline(app));  // the button is off while the request is out
   try {
     await app.api(path, { method, body });
   } catch (e) {
@@ -686,11 +753,13 @@ function drawTests(app) {
         <td><button type="button" class="link" data-del="${esc(r.id)}" aria-label="Delete this result">Delete</button></td></tr>`).join("")}
       </table></div>
       <p class="muted small">Colors from other projects show their filament's name: a filament counts as the same when its preset and color match.</p>`;
-    for (const b of box.querySelectorAll("[data-del]")) b.onclick = async () => {
+    for (const b of box.querySelectorAll("[data-del]")) b.onclick = () => {
       if (!window.confirm("Delete this test result? Recommendations that rely on it will be measured again without it.")) return;
-      await app.api(`calibration/${seg(b.dataset.del)}`, { method: "DELETE" });
-      ui.sigs = {};
-      refresh(app);
+      withButton(b, async () => {
+        await app.api(`calibration/${seg(b.dataset.del)}`, { method: "DELETE" });
+        ui.sigs = {};
+        await refresh(app);
+      });
     };
   });
 }
@@ -731,9 +800,9 @@ function buildForms(app) {
     $("mc-plate-pic").innerHTML = plateSvg(surf.map(colourOf), colourOf(c), depths);
     for (const i of $("mc-surfaces").querySelectorAll("input")) i.disabled = +i.value === c;
   };
-  make.addEventListener("change", pic);
-  make.addEventListener("input", () => { ui.formDirty = true; });
-  make.addEventListener("change", () => { ui.formDirty = true; });
+  // one handler each, replaced when the forms are built again (listeners would pile up)
+  make.onchange = () => { pic(); ui.formDirty = true; };
+  make.oninput = () => { ui.formDirty = true; };
   pic();
   make.onsubmit = async (e) => {
     e.preventDefault();
@@ -750,10 +819,18 @@ function buildForms(app) {
       let res;
       if (app.state.project.dialogs) res = await app.api("testplate", { method: "POST", body: { ...body, dialog: true } });
       else {
+        // Without a native dialog (Windows, Linux): a path typed here. An existing file is
+        // replaced only after asking, as saving a run does.
         const dir = app.state.project.save_dir.replace(/[\\/]*$/, "/");
         const dest = window.prompt("Save the test plate as", `${dir}${app.state.project.name.replace(/\.3mf$/i, "")} - color test.3mf`);
         if (!dest) return;
-        res = await app.api("testplate", { method: "POST", body: { ...body, path: dest, overwrite: true } });
+        try {
+          res = await app.api("testplate", { method: "POST", body: { ...body, path: dest } });
+        } catch (ex) {
+          if (!String(ex.message).includes("already exists")) throw ex;
+          if (!window.confirm(`${dest} already exists. Replace it?`)) return;
+          res = await app.api("testplate", { method: "POST", body: { ...body, path: dest, overwrite: true } });
+        }
       }
       if (res.cancelled) return;
       out.innerHTML = `Saved <code>${esc(res.saved)}</code>. Open it in the slicer, print it, and look at each column's bands:
@@ -792,8 +869,8 @@ function buildForms(app) {
       .map(([v, l], i) => `<label class="check"><input type="radio" name="mc-verdict" value="${v}" ${i === 0 ? "checked" : ""}>${l}</label>`).join("");
   };
   for (const b of rec.querySelectorAll("[data-kind]")) b.onclick = () => { setKind(b.dataset.kind); ui.formDirty = true; };
-  rec.addEventListener("input", () => { ui.formDirty = true; });
-  rec.addEventListener("change", () => { ui.formDirty = true; });
+  rec.oninput = () => { ui.formDirty = true; };
+  rec.onchange = () => { ui.formDirty = true; };
   setKind(kind);
   rec.onsubmit = async (e) => {
     e.preventDefault();

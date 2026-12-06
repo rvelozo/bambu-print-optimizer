@@ -65,6 +65,7 @@
     </nav>
 
     <div id="summary" class="summary"></div>
+    <p id="view-error" class="error" role="alert" hidden></p>
 
     <section id="tab-layers" class="tab" role="tabpanel">
       <div class="toolbar">
@@ -92,7 +93,6 @@
         <figure class="pane"><canvas id="canvas-a"></canvas><figcaption id="cap-a"></figcaption></figure>
         <figure class="pane" id="pane-b"><canvas id="canvas-b"></canvas><figcaption id="cap-b"></figcaption></figure>
       </div>
-      <div id="tooltip" class="tooltip" hidden></div>
       <div id="legend" class="legend"></div>
     </section>
 
@@ -116,6 +116,8 @@
     </section>
   </main>
 </div>
+<!-- One tooltip for every tab's charts and canvases: outside the tab sections, so it shows whichever tab is open -->
+<div id="tooltip" class="tooltip" hidden></div>
 <script type="module" src="/web/app.js"></script>
 <script type="module" src="/web/optimize.js"></script>
 <script type="module" src="/web/overview.js"></script>

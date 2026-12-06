@@ -1,7 +1,7 @@
 // The designer tab: pick settings to search, run them through the real slicer,
 // and choose a point on the Pareto front with importance sliders and limits.
 import { fmtTime, fmtDelta } from "./charts.js";
-import { escapeHtml as esc, seg } from "./shared.js";
+import { escapeHtml as esc, keepFocus, latest, pollEvery, seg, withButton } from "./shared.js";
 
 const NS = "http://www.w3.org/2000/svg";
 const svgEl = (tag, attrs = {}, parent) => {
@@ -15,8 +15,9 @@ const ui = {
   catalog: null, catalogPlate: null, searches: [], selected: null, picked: null, manual: false,
   weights: { time_s: 5, grams: 3, stiffness: 3, quality: 0, cost: 0, near_cap_s: 0 },
   limits: { maxTime: "", minStiffness: "" }, yGoal: "grams", checked: new Set(["bridge_speed", "top_shell_layers"]),
-  values: {},
+  values: {}, listSig: null, resultsSig: null,
 };
+const requests = latest();  // only the newest list of searches draws: never another plate's under this plate
 
 function goalValue(goal, v) {
   if (v == null) return "–";
@@ -65,16 +66,21 @@ function start(app) {
       </div>
       <div class="d-results" id="d-results"><p class="muted">Pick settings and start a search. Results appear as each slice finishes.</p></div>
     </div>`;
-  section.querySelector("#d-sens").onclick = () => create(app, "sensitivity");
-  section.querySelector("#d-grid").onclick = () => create(app, "grid");
-  setInterval(() => { if (app.state.tab === "designer") refreshSearches(app); }, 2000);
+  section.querySelector("#d-sens").onclick = (e) => create(app, "sensitivity", e.currentTarget);
+  section.querySelector("#d-grid").onclick = (e) => create(app, "grid", e.currentTarget);
+  pollEvery(2000, () => app.state.tab === "designer" && !!ui.catalog, () => refreshSearches(app));
 }
 
+// The settings this plate can search. False when the plate changed while they loaded.
 async function loadCatalog(app) {
-  if (ui.catalogPlate === app.state.plate && ui.catalog) return;
-  ui.catalog = await app.api(`catalog?plate=${seg(app.state.plate)}`);
-  ui.catalogPlate = app.state.plate;
+  const plate = app.state.plate;
+  if (ui.catalogPlate === plate && ui.catalog) return true;
+  const catalog = await app.api(`catalog?plate=${seg(plate)}`);
+  if (plate !== app.state.plate) return false;
+  ui.catalog = catalog;
+  ui.catalogPlate = plate;
   for (const k of ui.catalog.knobs) if (!(k.key in ui.values)) ui.values[k.key] = k.values.join(", ");
+  return true;
 }
 
 function knobList() {
@@ -112,32 +118,50 @@ function renderCount(app) {
     : "Tick at least one setting.";
 }
 
-async function create(app, kind) {
+async function create(app, kind, button) {
   const err = document.getElementById("d-error");
   err.textContent = "";
   const knobs = knobList();
   if (!knobs.length) { err.textContent = "Tick at least one setting to search."; return; }
   if (knobs.some((k) => !k.values.length)) { err.textContent = "Every ticked setting needs at least one value."; return; }
-  try {
+  await withButton(button, async () => {
     const s = await app.api("searches", { method: "POST", body: { plate: app.state.plate, kind, knobs } });
     ui.selected = s.id;
     ui.manual = false;
-    await refreshSearches(app);
-  } catch (e) {
-    err.textContent = e.message;
-  }
+    await refreshSearches(app, true);
+  }, (message) => { err.textContent = message; });
 }
 
-async function refreshSearches(app) {
-  const data = await app.api(`searches?plate=${seg(app.state.plate)}`);
+// The plate's searches, as the app has them now. The timer's own failures are let pass (what is
+// shown stays); a failure right after an action is the action's to report (`strict`).
+async function refreshSearches(app, strict = false) {
+  const token = requests.next();
+  const plate = app.state.plate;
+  let data;
+  try {
+    data = await app.api(`searches?plate=${seg(plate)}`);
+  } catch (e) {
+    if (strict) throw e;
+    return;
+  }
+  if (!requests.current(token) || plate !== app.state.plate || ui.catalogPlate !== plate) return;  // a late answer
   ui.searches = data.searches;
   if (!ui.selected || !ui.searches.find((s) => s.id === ui.selected)) ui.selected = ui.searches[0]?.id || null;
   renderSearchList(app);
   renderResults(app);
 }
 
+// Redrawn only when what it lists changes, and then with keyboard focus put back where it was:
+// the timer must not take focus off Stop, Continue or Delete every two seconds.
 function renderSearchList(app) {
   const list = document.getElementById("d-searches");
+  const sig = JSON.stringify([ui.selected, ui.searches.map((s) => [s.id, s.kind, s.by, s.knobs.map((k) => k.key), s.counts, s.total, s.eta_s])]);
+  if (sig === ui.listSig) return;
+  ui.listSig = sig;
+  keepFocus(list, () => buildSearchList(app, list));
+}
+
+function buildSearchList(app, list) {
   if (!ui.searches.length) { list.innerHTML = `<li class="muted small">None yet.</li>`; return; }
   list.innerHTML = "";
   for (const s of ui.searches) {
@@ -147,15 +171,21 @@ function renderSearchList(app) {
     const left = (Number(s.counts.queued) || 0) + (Number(s.counts.active) || 0);
     const failed = Number(s.counts.error) || 0, stopped = Number(s.counts.cancelled) || 0;
     const what = s.knobs.map((k) => k.key).join(", ");
-    li.innerHTML = `<button type="button" class="link d-open">${s.kind === "grid" ? "All combinations" : "Each alone"} of ${esc(what)}${s.by ? " (from Optimize)" : ""}</button>
+    li.innerHTML = `<button type="button" class="link d-open" data-search="${esc(s.id)}" data-do="open">${s.kind === "grid" ? "All combinations" : "Each alone"} of ${esc(what)}${s.by ? " (from Optimize)" : ""}</button>
       <div class="muted small">${done} of ${total} sliced${left ? `, ${left} to go${s.eta_s ? `, about ${fmtTime(s.eta_s)}` : ""}` : ""}${failed ? `, ${failed} failed` : ""}${stopped ? `, ${stopped} stopped` : ""}</div>
       <div class="run-actions"></div>`;
     li.querySelector(".d-open").onclick = () => { ui.selected = s.id; ui.manual = false; renderSearchList(app); renderResults(app); };
     const act = li.querySelector(".run-actions");
-    const btn = (text, fn) => { const b = document.createElement("button"); b.type = "button"; b.className = "link"; b.textContent = text; b.onclick = fn; act.appendChild(b); };
-    if (left) btn("Stop", async () => { await app.api(`searches/${seg(s.id)}/cancel`, { method: "POST" }); refreshSearches(app); });
-    if (s.counts.cancelled || s.counts.error) btn("Continue", async () => { await app.api(`searches/${seg(s.id)}/resume`, { method: "POST" }); refreshSearches(app); });
-    btn("Delete", async () => { await app.api(`searches/${seg(s.id)}`, { method: "DELETE" }); if (ui.selected === s.id) ui.selected = null; refreshSearches(app); });
+    const btn = (text, fn) => {
+      const b = document.createElement("button");
+      b.type = "button"; b.className = "link"; b.textContent = text;
+      b.dataset.search = s.id; b.dataset.do = text.toLowerCase();
+      b.onclick = () => withButton(b, fn);  // a failed request is said, and the button works again
+      act.appendChild(b);
+    };
+    if (left) btn("Stop", async () => { await app.api(`searches/${seg(s.id)}/cancel`, { method: "POST" }); await refreshSearches(app, true); });
+    if (s.counts.cancelled || s.counts.error) btn("Continue", async () => { await app.api(`searches/${seg(s.id)}/resume`, { method: "POST" }); await refreshSearches(app, true); });
+    btn("Delete", async () => { await app.api(`searches/${seg(s.id)}`, { method: "DELETE" }); if (ui.selected === s.id) ui.selected = null; await refreshSearches(app, true); });
     list.appendChild(li);
   }
 }
@@ -212,12 +242,16 @@ function pickIndex(pts) {
 function renderResults(app) {
   const box = document.getElementById("d-results");
   const s = ui.searches.find((x) => x.id === ui.selected);
-  if (!s) { box.innerHTML = `<p class="muted">Pick settings and start a search. Results appear as each slice finishes.</p>`; return; }
+  if (!s) {
+    if (ui.resultsSig !== "none") box.innerHTML = `<p class="muted">Pick settings and start a search. Results appear as each slice finishes.</p>`;
+    ui.resultsSig = "none";
+    return;
+  }
   const pts = points(s);
   const base = app.state.runs.find((r) => r.plate === s.plate && r.kind === "baseline");
   const baseGoals = base && base.goals;
   const goalsAvail = Object.keys(ui.catalog.goals).filter((g) => pts.some((p) => p[g] != null));
-  const pct = Math.round((100 * s.counts.done) / s.total);
+  const pct = s.total ? Math.round((100 * s.counts.done) / s.total) : 0;
   if (!box.querySelector(".d-controls")) {
     box.innerHTML = `
       <div class="d-progress"><div class="bar"><span></span></div><span class="muted small" id="d-prog"></span></div>
@@ -253,8 +287,14 @@ function renderResults(app) {
     const i = pickIndex(pts);
     ui.picked = i == null ? null : pts[i].c.run_id;
   }
+  // The chart, the picked candidate and the effects are drawn again only when what they show
+  // changed (or the chart has another width), with keyboard focus put back: not every poll.
+  const sig = JSON.stringify([s.id, s.kind, pts.map((p) => [p.c.run_id, p.c.goals]), baseGoals, ui.picked, ui.manual,
+    ui.weights, ui.limits, ui.yGoal, document.getElementById("d-plot").clientWidth]);
+  if (sig === ui.resultsSig) return;
+  ui.resultsSig = sig;
   drawScatter(app, pts, baseGoals);
-  renderPicked(app, pts, baseGoals);
+  keepFocus(document.getElementById("d-picked"), () => renderPicked(app, pts, baseGoals));
   renderTornado(s, baseGoals);
 }
 
@@ -351,7 +391,8 @@ function renderPicked(app, pts, baseGoals) {
       <button type="button" class="ghost" id="d-save">Save as .3mf</button>
     </div>
     <p class="muted small">Stiffness is a proxy and surface quality isn't measured: print a test piece before a batch.</p>`;
-  box.querySelector("#d-compare").onclick = async () => {
+  const compare = box.querySelector("#d-compare"), save = box.querySelector("#d-save");
+  compare.onclick = () => withButton(compare, async () => {
     await app.api(`runs/${seg(p.c.run_id)}/pin`, { method: "POST", body: { pinned: true } });
     await app.poll();
     const base = app.state.runs.find((r) => r.plate === app.state.plate && r.kind === "baseline");
@@ -359,12 +400,12 @@ function renderPicked(app, pts, baseGoals) {
     app.state.B = p.c.run_id;
     app.renderRuns();
     app.switchTab("layers");
-  };
-  box.querySelector("#d-save").onclick = async () => {
+  });
+  save.onclick = () => withButton(save, async () => {
     const run = app.state.runs.find((r) => r.id === p.c.run_id) || { id: p.c.run_id, label: p.c.label };
     if (!assign.length) { window.alert("These are your current settings; there is nothing new to save."); return; }
     await app.saveRun(run);
-  };
+  });
 }
 
 function renderTornado(s, baseGoals) {
@@ -400,14 +441,18 @@ function renderTornado(s, baseGoals) {
 }
 
 async function render(app) {
-  await loadCatalog(app);
+  if (!(await loadCatalog(app))) return;  // the plate changed while its settings loaded: its own render follows
   if (document.getElementById("d-knobs").dataset.plate !== String(app.state.plate)) {
     document.getElementById("d-knobs").dataset.plate = String(app.state.plate);
     renderKnobs(app);
     ui.selected = null;
+    ui.searches = [];
+    ui.listSig = null;
+    ui.resultsSig = null;
+    document.getElementById("d-searches").innerHTML = "";
     document.getElementById("d-results").innerHTML = "";
   }
-  await refreshSearches(app);
+  await refreshSearches(app, true);
 }
 
 if (window.slicerApp) start(window.slicerApp);

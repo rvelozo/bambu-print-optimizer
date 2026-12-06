@@ -79,6 +79,7 @@ button, select, input { font: inherit; color: inherit; }
 .run-pick button.on-a { background: var(--a); color: #fff; border-color: var(--a); }
 .run-pick button.on-b { background: var(--b); color: #2b1600; border-color: var(--b); }
 .run-status { font-size: 13px; color: var(--accent-ink); }
+.run-note { grid-column: 1 / 3; font-size: 12px; color: var(--muted); }
 .run-actions { grid-column: 1 / 3; display: flex; gap: 10px; font-size: 13px; }
 
 .try form { display: flex; flex-direction: column; gap: 10px; margin-top: 8px; }
@@ -109,6 +110,7 @@ button.icon { background: none; border: none; color: var(--muted); cursor: point
 .stat .delta.good { color: var(--good); }
 .stat .delta.bad { color: var(--bad); }
 .stat .key { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 5px; }
+.summary-note { flex-basis: 100%; margin: -14px 0 0; font-size: 13px; color: var(--muted); max-width: 90ch; }
 
 .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 20px; margin-bottom: 10px; }
 .slider { display: flex; align-items: center; gap: 10px; flex: 1 1 360px; font-size: 13px; color: var(--muted); }
@@ -372,12 +374,15 @@ input.num { width: 72px; }
 .mc-seg.part { background: var(--c); }
 .mc-seg.tower { background: repeating-linear-gradient(135deg, var(--c) 0 4px, color-mix(in srgb, var(--c) 40%, #8f949b) 4px 7px); }
 .mc-seg.support { background: color-mix(in srgb, var(--c) 45%, #8f949b); }
+/* purged between colors: upright stripes, apart from the tower's slanted ones */
+.mc-seg.flush { background: repeating-linear-gradient(90deg, var(--c) 0 2px, color-mix(in srgb, var(--c) 30%, #8f949b) 2px 5px); }
 .mc-key { display: inline-block; width: 14px; height: 10px; margin: 0 4px 0 10px; vertical-align: -1px; border-radius: 2px; --c: #3a3530;
   outline: 1px solid #8f949b; }
 .mc-key:first-child { margin-left: 0; }
 .mc-key.part { background: var(--c); }
 .mc-key.tower { background: repeating-linear-gradient(135deg, var(--c) 0 3px, #8f949b 3px 5px); }
 .mc-key.support { background: color-mix(in srgb, var(--c) 45%, #8f949b); }
+.mc-key.flush { background: repeating-linear-gradient(90deg, var(--c) 0 2px, #8f949b 2px 4px); }
 .mc-cards { display: flex; flex-direction: column; gap: 14px; }
 .mc-card { display: grid; grid-template-columns: 250px minmax(0, 1fr); gap: 18px; background: var(--panel); border: 1px solid var(--line);
   border-radius: 10px; padding: 14px 16px; }

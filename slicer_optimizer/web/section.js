@@ -2,10 +2,10 @@
 // shells and infill layer by layer. Gaps between material (slots, channels,
 // clearances) are measured as sliced; stiffness is compared between A and B.
 import { featureColor } from "./colors.js";
-import { parseLayer } from "./layerview.js";
-import { escapeHtml as esc, seg } from "./shared.js";
+import { escapeHtml as esc, latest, seg } from "./shared.js";
 
-const ui = { axis: "x", at: null, exag: "auto", plate: null, view: null, data: {} };
+const ui = { axis: "x", at: null, exag: "auto", plate: null, view: null, data: {}, mapKey: null };
+const requests = latest();  // only the newest render or cut draws; a late answer for an earlier one is dropped
 
 function fmtMm(v) { return `${v.toFixed(2)} mm`; }
 
@@ -39,6 +39,7 @@ function start(app) {
       <canvas id="s-map" class="s-map" aria-label="Top view: click to place the cut"></canvas>
       <div id="s-props" class="s-props"></div>
     </div>
+    <p id="s-error" class="error" role="alert"></p>
     <div id="s-panes"></div>
     <p class="muted small">Spans are beads cut by the plane at their sliced width (centre ± half the line width). Gaps between them are clearances as sliced, not as printed; real lines spread a little.</p>`;
   section.querySelector("#s-axis").onchange = (e) => { ui.axis = e.target.value; ui.at = null; render(app); };
@@ -62,10 +63,29 @@ function start(app) {
   });
 }
 
+// Nothing sliced to cut (the plate is still slicing, failed, or is empty): say so, and leave no
+// map, section or figures from the plate that was showing before.
+function clear(a) {
+  ui.data = {};
+  ui.mapLayer = null;
+  ui.mapKey = null;
+  ui.map = null;
+  const c = document.getElementById("s-map");
+  if (c && c.getContext) c.getContext("2d").clearRect(0, 0, c.width, c.height);
+  document.getElementById("s-props").innerHTML = "";
+  document.getElementById("s-pos-out").textContent = "";
+  document.getElementById("s-error").textContent = "";
+  document.getElementById("s-panes").innerHTML = `<p class="muted">${
+    a && a.status === "error" ? "Nothing to cut: this plate couldn't be sliced." : "The section appears when this plate has been sliced."}</p>`;
+}
+
 async function render(app) {
+  const token = requests.next();
   const a = app.runById(app.state.A);
-  const aa = await app.analysisOf(a);
-  if (!aa) return;
+  let aa = null;
+  try { aa = await app.analysisOf(a); } catch (e) { /* the page says so above the tabs */ }
+  if (!requests.current(token)) return;
+  if (!aa) { clear(a); return; }
   const bb = aa.bbox;
   const [lo, hi] = ui.axis === "x" ? [bb[0], bb[2]] : [bb[1], bb[3]];
   const pos = document.getElementById("s-pos");
@@ -76,11 +96,18 @@ async function render(app) {
   document.getElementById("s-pos-out").textContent = `${ui.axis} = ${ui.at.toFixed(2)} mm`;
   // top view of the biggest layer, to place the cut
   const big = aa.layers.reduce((best, l) => (l.bbox && (!best || area(l) > area(best)) ? l : best), null);
-  ui.mapLayer = big ? parseLayer(await app.api(`runs/${seg(a.id)}/layer/${seg(big.index)}`)) : null;
+  const mapKey = `${app.runKey(a)}|${big ? big.index : ""}`;
+  if (ui.mapKey !== mapKey) {
+    // through the app's layer cache, which reads each segment at the width the analysis gives
+    const layer = big ? await app.layerOf(a, big.index) : null;
+    if (!requests.current(token)) return;
+    ui.mapLayer = layer;
+    ui.mapKey = mapKey;
+  }
   ui.mapFeatures = aa.features;
   ui.mapBbox = bb;
   drawMap(app);
-  await load(app);
+  await load(app, token);
 }
 
 const area = (l) => (l.bbox[2] - l.bbox[0]) * (l.bbox[3] - l.bbox[1]);
@@ -117,10 +144,22 @@ function drawMap(app) {
   ctx.stroke();
 }
 
-async function load(app) {
+// Cuts runs A and B at the position shown. The cut that was asked for last is the one drawn:
+// an answer that comes back after the slider moved on, or the runs changed, is dropped.
+async function load(app, token = requests.next()) {
   const runs = [app.runById(app.state.A), app.runById(app.state.B)].filter((r) => r && r.status === "done");
-  ui.data = {};
-  for (const r of runs) ui.data[r.id] = await app.api(`runs/${seg(r.id)}/section?axis=${seg(ui.axis)}&at=${seg(ui.at)}`);
+  const axis = ui.axis, at = ui.at;
+  const error = document.getElementById("s-error");
+  let cuts;
+  try {
+    cuts = await Promise.all(runs.map((r) => app.api(`runs/${seg(r.id)}/section?axis=${seg(axis)}&at=${seg(at)}`)));
+  } catch (e) {
+    if (requests.current(token)) error.textContent = `The section couldn't be cut: ${e.message}`;
+    return;
+  }
+  if (!requests.current(token)) return;
+  error.textContent = "";
+  ui.data = Object.fromEntries(runs.map((r, i) => [r.id, cuts[i]]));
   ui.view = null;
   draw(app);
 }
@@ -137,6 +176,7 @@ function union(spans) {
 function draw(app) {
   const panes = document.getElementById("s-panes");
   const runs = [app.runById(app.state.A), app.runById(app.state.B)].filter((r) => r && ui.data[r.id]);
+  if (!runs.length) return;  // nothing sliced to cut: clear() has said so
   panes.innerHTML = runs.map((r, k) => `<figure class="s-pane"><figcaption>${k ? "B" : "A"}: ${esc(r.label)}</figcaption><canvas data-run="${esc(r.id)}"></canvas></figure>`).join("");
   const all = runs.map((r) => ui.data[r.id]);
   let lo = Infinity, hi = -Infinity, ztop = 0;

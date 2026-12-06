@@ -13,28 +13,36 @@ SLAB_AREA = 0.5  # layers whose footprint is at least this share of the largest 
 def stiffness_proxy(analysis: dict) -> float | None:
     """Bending stiffness of the part's main slab, relative to a solid slab.
 
-    The slab is the layers whose footprint (bounding box) is at least half the
-    largest layer's, so a tall rib or tab on a flat part (the v7 lid's front
-    bar) doesn't count as part of the plate. Material fraction per layer is the
-    extruded volume over the volume inside its outer walls (outline_mm2 x h),
-    capped at 1: solid layers read 1.01-1.07, a thick bridge layer 1.4. The
+    Only the part's own plastic counts (each layer's part_mm3 and part_bbox, from
+    layers.build): supports, a prime tower, a skirt, a brim and priming lines are
+    not the part, and counting them read a towered plate as 100 % solid whatever
+    its infill, and a small part with a wide brim as its first layer alone.
+
+    The slab is the layers whose footprint (the part's bounding box) is at least
+    half the largest layer's, so a tall rib or tab on a flat part (the v7 lid's
+    front bar) doesn't count as part of the plate. Material fraction per layer is
+    the part's extruded volume over the volume inside its outer walls (outline_mm2
+    x h), capped at 1: solid layers read 0.95-1.02, a thick bridge layer 1.4. The
     reference is the part's own outline, so less infill always reads as less
     material. (A reference taken from the densest slab layers moved with the
     infill wherever most layers have sparse infill: the v7 rails read 88/82/79 %
     at 5/15/25 % infill.) Beam theory with perfect layer bonding, about the
     slab's own neutral axis: meaningful for flat parts, and only to compare
-    variants of the same part. None when a slab layer's outline isn't known.
+    variants of the same part. None when a slab layer's outline isn't known, or
+    when the slab holds no plastic to measure.
     """
-    layers = [l for l in analysis["layers"] if l["index"] > 0 and l["ext_count"] > 0 and l["h"] > 0 and l.get("bbox")]
+    layers = [l for l in analysis["layers"] if l["index"] > 0 and l["h"] > 0 and l.get("part_bbox")]
     if not layers:
         return None
-    area = lambda l: (l["bbox"][2] - l["bbox"][0]) * (l["bbox"][3] - l["bbox"][1])
+    area = lambda l: (l["part_bbox"][2] - l["part_bbox"][0]) * (l["part_bbox"][3] - l["part_bbox"][1])
     biggest = max(area(l) for l in layers)
-    rows = [(l["z"], l["h"], l["volume_mm3"], l.get("outline_mm2")) for l in layers if area(l) >= SLAB_AREA * biggest]
+    rows = [(l["z"], l["h"], l.get("part_mm3") or 0.0, l.get("outline_mm2")) for l in layers if area(l) >= SLAB_AREA * biggest]
     if not rows or any(not outline or outline <= 0 for *_, outline in rows):
         return None
     parts = [(z - h / 2, h, min(v / (outline * h), 1.0)) for z, h, v, outline in rows]
     mass = sum(f * h for _, h, f in parts)
+    if mass <= 0:
+        return None
     zbar = sum(f * h * zc for zc, h, f in parts) / mass
     inertia = sum(f * (h ** 3 / 12 + h * (zc - zbar) ** 2) for zc, h, f in parts)
     height = max(z for z, *_ in rows) - min(z - h for z, h, *_ in rows)

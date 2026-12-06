@@ -1,6 +1,7 @@
 import gzip
 from array import array
 import hashlib
+import json
 import math
 import os
 import tempfile
@@ -100,6 +101,138 @@ class PlannerTest(unittest.TestCase):
         self.assertEqual(an["segments"]["merged"], 2)
         self.assertAlmostEqual(sum(l["time_s"] for l in an["layers"]), an["total_s"], places=3)
         self.assertEqual(len(blob) % 4, 0)
+
+
+class TotalPrecisionTest(unittest.TestCase):
+    """Bambu Studio's total was a single-precision sum up to 02.08 (TimeMachine::time, a float) and
+    is a double from 02.09 on; the sums per feature stayed single precision. bambu_total_s follows
+    the version in the G-code's header."""
+
+    # 100,000 s of dwell, then 4,000 moves of 5 ms: next to that total a float steps by 7.8 ms,
+    # so each move is rounded up to a whole step and the single-precision sum runs 12 s ahead
+    BODY = "M83\nG1 X10 F6000\nG1 X20\nG1 X30\nM400 S100000\nG1 X40\nG1 X50\n" + "G1 X50.1\nG1 X50\n" * 2000
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def analyze(self, version):
+        head = HEADER if version is None else HEADER.replace(
+            "; HEADER_BLOCK_START\n", f"; HEADER_BLOCK_START\n; BambuStudio {version}\n")
+        p = Path(self.tmp.name) / "t.gcode"
+        p.write_text(head + self.BODY)
+        return gcode.analyze(p)
+
+    def test_single_precision_up_to_02_08(self):
+        for version in ("02.08.02.61", "02.08.04.57", None, "not a version"):
+            a = self.analyze(version)
+            self.assertGreater(abs(a.bambu_total_s - a.total_s), 5, version)
+
+    def test_double_from_02_09_on(self):
+        for version in ("02.09.02.62", "02.10.00.01", "03.00.00.00"):
+            a = self.analyze(version)
+            self.assertEqual(a.slicer_version[:2], tuple(int(x) for x in version.split(".")[:2]))
+            # each block's time is still a float before it is added (TimeBlock::time())
+            self.assertAlmostEqual(a.bambu_total_s, a.total_s, delta=0.01, msg=version)
+
+    def test_the_sums_per_feature_stay_single_precision(self):
+        old, new = self.analyze("02.08.02.61"), self.analyze("02.09.02.62")
+        self.assertEqual(old.time_by_feature(bambu=True), new.time_by_feature(bambu=True))
+        self.assertGreater(abs(new.time_by_feature(bambu=True)["Undefined"] - new.time_by_feature()["Undefined"]), 5)
+        self.assertEqual(old.total_s, new.total_s)
+
+
+class UnreadableLinesTest(unittest.TestCase):
+    """G-code can come from anywhere (a project's custom G-code goes into it as written): a line
+    the reader can't make sense of is skipped and counted, and never fails the analysis."""
+
+    START = ("M83\n; CHANGE_LAYER\n; Z_HEIGHT: 0.2\n; LAYER_HEIGHT: 0.2\n; FEATURE: Outer wall\n; LINE_WIDTH: 0.45\n"
+             "G1 X0 Y0 F6000\n")
+    SQUARE = "G1 X10 Y0 E0.4\nG1 X10 Y10 E0.4\nG1 X0 Y10 E0.4\nG1 X0 Y0 E0.4\n"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.good = gcode.analyze(write(self.tmp.name, self.START + self.SQUARE))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def with_line(self, line, header=HEADER):
+        p = Path(self.tmp.name) / "t.gcode"
+        p.write_text(header + self.START + line + "\n" + self.SQUARE)
+        return gcode.analyze(p)
+
+    def test_a_tag_that_is_not_a_number_is_left_out(self):
+        for tag in ("; LINE_WIDTH: wide", "; LINE_WIDTH:", "; LAYER_HEIGHT: tall", "; Z_HEIGHT: top",
+                    "; LINE_WIDTH: nan", "; LAYER_HEIGHT: inf"):
+            a = self.with_line(tag)
+            self.assertEqual(a.unreadable, 1, tag)
+            self.assertEqual(list(a.width), list(self.good.width), tag)     # the last good width stays
+            self.assertEqual(list(a.height), list(self.good.height), tag)
+            self.assertEqual(a.layers, self.good.layers, tag)
+            self.assertEqual(a.total_s, self.good.total_s, tag)
+
+    def test_a_command_with_a_bad_number_is_skipped(self):
+        for line in ("G1 X Y5 E0.1", "G1 X5 F", "G1 X{x} Y5", "G0 Xabc", "G2 X5 Y5 Iabc J1 E0.1", "G92 E",
+                     "M201 Xabc", "M203 Xabc", "M205 Xabc", "G4 Sx", "M400 Px", "M622 J", "SYNC Tx", ";VG1 Ex F299",
+                     "G1 Xnan Y5 E0.1", "G1 Xinf Y5 E0.1", "G1 X1e999 Y5", "G1 X5 Fnan", "G92 Xnan", "G4 Snan",
+                     "G2 X5 Y5 Inan J1 E0.1", "G3 X5 Y5 I1 J1e999"):
+            a = self.with_line(line)
+            self.assertEqual(a.unreadable, 1, line)
+            self.assertEqual(len(a.x0), 4, line)
+            self.assertEqual((list(a.x0), list(a.y1)), (list(self.good.x0), list(self.good.y1)), line)
+            self.assertAlmostEqual(a.total_s, self.good.total_s, places=9, msg=line)
+            an, _ = layers.build(a)
+            self.assertEqual(an["unreadable_lines"], 1, line)
+            json.dumps(an, allow_nan=False)   # nothing that isn't finite got through
+
+    def test_readable_gcode_has_none(self):
+        self.assertEqual(self.good.unreadable, 0)
+        self.assertEqual(layers.build(self.good)[0]["unreadable_lines"], 0)
+
+    def test_a_header_total_that_is_not_a_number(self):
+        a = self.with_line("", header=HEADER.replace("[mm] : 10.0", "[mm] : n/a"))
+        self.assertEqual(a.unreadable, 1)
+        self.assertNotIn("filament_mm", a.header)
+        self.assertEqual(len(a.x0), 4)
+
+    def test_feature_names_are_plain_text_of_a_sane_length(self):
+        a = self.with_line("; FEATURE: " + "Outer\x07 wall<img src=x>" + "x" * 5000)
+        name = a.features[a.feat[0]]
+        self.assertEqual(len(name), gcode.MAX_FEATURE_NAME)
+        self.assertTrue(name.startswith("Outer wall<img src=x>xxx"))   # the page escapes it; here it only gets short
+        self.assertTrue(name.isprintable())
+        self.assertLess(len(json.dumps(layers.build(a)[0]["features"])), 200)
+
+    def test_a_feature_tag_without_a_name_is_no_feature(self):
+        a = self.with_line("; FEATURE:")
+        self.assertEqual({a.features[f] for f in a.feat}, {"Undefined"})
+        self.assertNotIn("", a.features)
+
+    def test_more_feature_names_than_a_byte_holds_fold_into_other(self):
+        many = "".join(f"; FEATURE: F{k}\nG1 X{k % 10} Y{1 + k % 7} E0.1\n" for k in range(400))
+        a = self.with_line(many.rstrip("\n"))
+        self.assertEqual(len(a.features), gcode.MAX_FEATURES)
+        self.assertEqual(a.features[-1], gcode.OTHER_FEATURE)
+        self.assertEqual(a.features[a.feat[-5]], gcode.OTHER_FEATURE)      # the 400th name
+        self.assertEqual(a.features[a.feat[10]], "F10")
+        an, blob = layers.build(a)
+        self.assertIn(gcode.OTHER_FEATURE, an["feature_totals"])
+        self.assertEqual(max(int(f) for f in array("f", blob)[9::len(an["ext_fields"])]), gcode.MAX_FEATURES - 1)
+
+    def test_an_arc_too_flat_or_too_large_to_be_one(self):
+        # so flat that the step between chords underflows to zero: one chord, from (0, 0) to (10, 0)
+        # (the square's first side then starts where it ends, so it adds nothing)
+        flat = self.with_line("G2 X10 Y0 I5 J1e15 E0.4")
+        self.assertEqual(flat.unreadable, 0)
+        self.assertEqual(len(flat.x0), 4)
+        self.assertEqual((flat.x0[0], flat.y0[0], flat.x1[0], flat.y1[0]), (0.0, 0.0, 10.0, 0.0))
+        self.assertAlmostEqual(flat.extruded_mm, 0.4 + 3 * 0.4, places=9)
+        # a full circle 1e12 mm across would be 30 million chords of 5 µm error
+        huge = self.with_line("G3 X0 Y0 I1e12 J0 P1 E0.4")
+        self.assertEqual(len(huge.x0), gcode.MAX_ARC_CHORDS + 4)
 
 
 class ArcTest(unittest.TestCase):
@@ -240,6 +373,65 @@ class MultiFilamentTest(unittest.TestCase):
         self.assertIsNone(an["flow"]["cap"])
         self.assertEqual(an["flow"]["near_cap_s"], 0)
 
+    # one layer printed by filament 1, then by filament 6 after a change
+    PRINT = ("M83\nT0\n; CHANGE_LAYER\n; Z_HEIGHT: 0.2\n; LAYER_HEIGHT: 0.2\n; LINE_WIDTH: 0.45\n; FEATURE: Outer wall\n"
+             "G1 X0 Y0 F6000\nG1 X100 Y0 E5\n{change}; FEATURE: Outer wall\nG1 X100 Y100 E5 F6000\nG1 X0 Y100 E5\nG1 X0 Y101\n")
+    DENSITY = "; filament_density = 1.24,1.24,1.24,1.24,1.24,1.30,1.24\n"
+
+    def use(self, change, header_extra=DENSITY):
+        p = Path(self.tmp.name) / "m.gcode"
+        p.write_text(MULTI_HEADER.replace("; CONFIG_BLOCK_END\n", header_extra + "; CONFIG_BLOCK_END\n")
+                     + self.PRINT.format(change=change))
+        a = gcode.analyze(p)
+        return a, layers.build(a)[0]["filaments"]
+
+    def test_the_purge_between_colors_is_a_bucket_of_its_own(self):
+        # The AMS purge is fed with the nozzle parked: no toolpath. Bambu Studio counts it in each
+        # filament's total, so it was missing from "grams" (0.227 g counted of the slicer's 0.57 g
+        # on a real two-filament plate). The de-retract before VFLUSH_START isn't purge.
+        a, f = self.use(CHANGE)
+        area = math.pi * 0.875 ** 2
+        one, six = f["by_filament"]
+        self.assertEqual((one["slot"], six["slot"]), (1, 6))
+        self.assertEqual(one["flush_g"], 0.0)
+        self.assertAlmostEqual(six["flush_g"], 41.5 * area * 1.30 / 1000, delta=0.0006)   # through the new filament
+        self.assertAlmostEqual(six["part_g"], 10 * area * 1.30 / 1000, delta=0.0006)
+        self.assertAlmostEqual(six["grams"], (10 + 41.5) * area * 1.30 / 1000, delta=0.0006)
+        self.assertAlmostEqual(one["grams"], 5 * area * 1.24 / 1000, delta=0.0006)
+        self.assertEqual(f["flush_g"], six["flush_g"])
+        self.assertAlmostEqual(a.flush_mm3[5], 41.5 * area, places=6)
+        self.assertAlmostEqual(a.extruded_mm, 15.0, places=9)        # the toolpaths, as before
+
+    def test_a_purge_written_as_real_moves_counts_too(self):
+        # printers that purge with the extruder itself: "; FLUSH_START", G1 E moves, "; FLUSH_END"
+        a, f = self.use("T5\n; FLUSH_START\nG1 E23.7 F523\nG1 E10.3 F50\n; FLUSH_END\nG1 E-2 F1800\nG1 E2 F300\n")
+        area = math.pi * 0.875 ** 2
+        self.assertAlmostEqual(f["by_filament"][1]["flush_g"], 34.0 * area * 1.30 / 1000, delta=0.0006)
+        self.assertAlmostEqual(f["flush_g"], 34.0 * area * 1.30 / 1000, delta=0.0006)
+
+    def test_no_purge_reads_zero(self):
+        a, f = self.use("T5\n")
+        self.assertEqual(f["flush_g"], 0.0)
+        self.assertEqual([x["flush_g"] for x in f["by_filament"]], [0.0, 0.0])
+        self.assertEqual(a.flush_mm3, {})
+
+    def test_a_filament_without_a_density_is_weighed_at_an_assumed_one_and_says_so(self):
+        _, f = self.use("T5\n")
+        self.assertEqual([x["density_assumed"] for x in f["by_filament"]], [False, False])
+        _, f = self.use("T5\n", header_extra="")
+        area = math.pi * 0.875 ** 2
+        self.assertEqual([x["density_assumed"] for x in f["by_filament"]], [True, True])
+        self.assertEqual([x["density"] for x in f["by_filament"]], [None, None])
+        self.assertAlmostEqual(f["by_filament"][1]["grams"], 10 * area * layers.ASSUMED_DENSITY / 1000, delta=0.0006)
+
+    def test_only_a_hex_color_reaches_the_page(self):
+        # a crafted project's color went from the G-code's settings into a style attribute
+        colors = '; filament_colour = #8FA98B;#20281F;#F5F1E8;#C2511A;#8F8874;#FFFFFF" onmouseover="alert(1);#c9a76fff\n'
+        a, f = self.use("T5\nG1 X50 Y50 E1 F6000\nT6\n", header_extra=colors)
+        info = layers.filament_info(a)
+        self.assertEqual([x["colour"] for x in info["filaments"]], ["#8FA98B", None, "#c9a76fff"])
+        self.assertEqual([x["colour"] for x in f["by_filament"]], ["#8FA98B", None, "#c9a76fff"])
+
 
 ORCA_HEAD = """; HEADER_BLOCK_START
 ; generated by Snapmaker Orca 2.4.2 on 2026-12-04 at 10:00:00
@@ -370,6 +562,40 @@ class SnapmakerOrcaTest(unittest.TestCase):
         floats = array("f")
         floats.frombytes(blob[an["layers"][1]["ext_offset"] * 4:(an["layers"][1]["ext_offset"] + an["layers"][1]["ext_count"] * stride) * 4])
         self.assertEqual([int(floats[k * stride + stride - 1]) for k in range(an["layers"][1]["ext_count"])], [0, 0, 1, 1])
+
+    def test_skirt_brim_and_support_ironing_are_not_the_part(self):
+        body = (";TYPE:Custom\nM83\nT0\n;LAYER_CHANGE\n;Z:0.2\n;HEIGHT:0.2\n;WIDTH:0.5\n"
+                ";TYPE:Skirt\nG1 X0 Y0 F6000\nG1 X100 Y0 E1\n;TYPE:Brim\nG1 X100 Y100 E2\n"
+                ";TYPE:Support ironing\nG1 X0 Y100 E4\n;TYPE:Outer wall\nG1 X0 Y0 E8\n")
+        an, _ = layers.build(self.run_body(body))
+        use = an["filaments"]["by_filament"][0]
+        g = math.pi * 0.875 ** 2 / 1000 * 1.24
+        self.assertAlmostEqual(use["other_g"], 3 * g, delta=0.0006)      # skirt and brim
+        self.assertAlmostEqual(use["support_g"], 4 * g, delta=0.0006)
+        self.assertAlmostEqual(use["part_g"], 8 * g, delta=0.0006)
+        self.assertEqual(use["flush_g"], 0.0)                              # a tool changer purges nothing
+        self.assertEqual(an["filaments"]["flush_g"], 0.0)
+        # and each layer says what is the part's: its plastic and its footprint
+        layer = an["layers"][1]
+        self.assertAlmostEqual(layer["part_mm3"], 8 * math.pi * 0.875 ** 2, delta=0.01)
+        self.assertAlmostEqual(layer["volume_mm3"], 15 * math.pi * 0.875 ** 2, delta=0.01)
+        self.assertEqual(layer["part_bbox"], [0.0, 0.0, 0.0, 100.0])
+        self.assertEqual(layer["bbox"], [0.0, 0.0, 100.0, 100.0])
+
+    def test_a_thick_internal_bridge_does_not_set_the_layer_height(self):
+        # Snapmaker Orca tags the first solid layer over sparse infill ";TYPE:Internal Bridge" with
+        # ";HEIGHT:0.4" in a 0.2 mm layer (320 such tags in a real 600-layer G-code); where those lines
+        # outrun the walls the layer read 0.4 mm
+        def layer(k, bridge):
+            g = (f";LAYER_CHANGE\n;Z:{0.2 * (k + 1):.2f}\n;HEIGHT:0.2\n;TYPE:Outer wall\n;WIDTH:0.42\nG1 X0 Y0 F6000\n"
+                 "G1 X20 Y0 E0.7\nG1 X20 Y20 E0.7\nG1 X0 Y20 E0.7\nG1 X0 Y0 E0.7\n")
+            if bridge:
+                return g + ";TYPE:Internal Bridge\n;HEIGHT:0.4\n;WIDTH:0.4\n" + "".join(
+                    f"G1 X1 Y{1 + i * 0.4:.1f} F6000\nG1 X19 Y{1 + i * 0.4:.1f} E1.2\n" for i in range(45)) + ";HEIGHT:0.2\n"
+            return g + ";TYPE:Sparse infill\n;WIDTH:0.45\nG1 X1 Y1 F6000\nG1 X19 Y19 E0.6\n"
+        a = self.run_body(";TYPE:Custom\nM83\nT0\n" + "".join(layer(k, k == 3) for k in range(6)))
+        self.assertEqual(a.layer_heights()[1:], [0.2] * 6)
+        self.assertEqual([l["h"] for l in layers.build(a)[0]["layers"][1:]], [0.2] * 6)
 
     def test_bambu_gcode_keeps_bambus_estimator(self):
         self.assertEqual(gcode.producer(write(self.tmp.name, "M83\n")), "bambu")

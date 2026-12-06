@@ -144,6 +144,18 @@ def snapmaker_setup_hint() -> str:
     return "set SNAPMAKER_ORCA_CLI, SNAPMAKER_ORCA_PROFILES and SNAPMAKER_ORCA_VERSION (see the README)"
 
 
+def same_file(a, b) -> bool:
+    """Whether two paths name one file on disk, however they are spelled.
+
+    Comparing resolved paths as text misses another spelling of the same file on
+    a volume that ignores case or Unicode form (Lid.3mf and lid.3mf on macOS).
+    False when either doesn't exist."""
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
 # ---- one app per data folder -----------------------------------------------------------
 
 def try_lock(fd: int, exclusive: bool = True) -> bool:

@@ -190,6 +190,14 @@ class Project:
                 return (obj.overrides[key], "object")
         return (self.print_settings.get(key), "print-wide")
 
+    def used(self, key: str):
+        """The print-wide value the slicer slices with.
+
+        For Bambu Studio that is the file's value. A re-basing slicer (Snapmaker Orca)
+        takes the installed preset's value for every setting the file doesn't list as
+        its own change, so there the file's value can differ from what is sliced."""
+        return self.print_settings.get(key)
+
     def variants(self) -> list[str]:
         """The extruder variants per-variant lists have one entry for (Bambu P2S: Standard, High Flow,
         E3D High Flow; Snapmaker U1: standard, high_flow)."""

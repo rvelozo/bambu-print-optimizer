@@ -78,6 +78,9 @@ class SliceResult:
     version: str | None = None  # the tag of the slicer that sliced it
     tool_changes: int | None = None
     layers: int | None = None
+    # presets a re-basing slicer couldn't be given because they aren't installed ("process X"):
+    # the slice then uses the file's own values for that kind of setting, unlike the slicer's window
+    rebase_missing: list[str] = field(default_factory=list)
 
     @property
     def support_s(self) -> float:

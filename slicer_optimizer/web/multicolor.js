@@ -2,7 +2,7 @@
 // what can be changed to spend less of it (measured by real slices), and a recommendation
 // limited to what test prints on this printer have shown to look right.
 import { fmtTime, fmtDelta } from "./charts.js";
-import { escapeHtml as esc } from "./opener.js";
+import { escapeHtml as esc, safeColor, seg } from "./shared.js";
 
 const DEPTH = "mmu_segmented_region_max_width", CORE = "@base_filament", PRIME = "prime_volume";
 const INTERLOCK = "mmu_segmented_region_interlocking_depth", WALLS = "wipe_tower_wall_type", TOWER = "enable_prime_tower";
@@ -48,22 +48,26 @@ function filaments(app) {
   return app.state.project.filaments || [];
 }
 
+// A filament's color as a small square. The color is checked (safeColor), so a file can't add
+// style declarations of its own here.
 function swatch(colour) {
-  return `<span class="mc-sw" style="background:${esc(colour || "#ccc")}"></span>`;
+  return `<span class="mc-sw" style="background:${safeColor(colour)}"></span>`;
 }
 
 function filamentLabel(app, slot, short = false) {
   const f = filaments(app).find((x) => x.slot === +slot) || {};
-  return `${swatch(f.colour)}${short ? "" : "Filament "}${slot}${!short && f.name ? ` <span class="muted">${esc(f.name)}</span>` : ""}`;
+  return `${swatch(f.colour)}${short ? "" : "Filament "}${esc(slot)}${!short && f.name ? ` <span class="muted">${esc(f.name)}</span>` : ""}`;
 }
 
+// A setting's value as the page words it (markup). Values come from the project file, so every
+// branch escapes what it shows.
 function valueLabel(app, key, v) {
-  if (key === DEPTH) return v === "0" ? "no limit" : `${v} mm`;
-  if (key === PRIME) return `${v} mm³`;
+  if (key === DEPTH) return String(v) === "0" ? "no limit" : `${esc(v)} mm`;
+  if (key === PRIME) return `${esc(v)} mm³`;
   if (key === CORE) return filamentLabel(app, v, true);
   if (key === WALLS) return v === "rectangle" ? "plain rectangle" : esc(v);
-  if (key === TOWER) return v === "0" ? "no tower" : "tower";
-  if (key === INTERLOCK) return `${v} mm`;
+  if (key === TOWER) return String(v) === "0" ? "no tower" : "tower";
+  if (key === INTERLOCK) return `${esc(v)} mm`;
   return esc(v);
 }
 
@@ -122,7 +126,7 @@ async function refresh(app) {
   const plate = app.state.plate;
   try {
     const q = new URLSearchParams({ plate, include: [...ui.include].join(",") });
-    const [data, cal] = await Promise.all([app.api(`colors?${q}`), app.api(`calibration?plate=${plate}`)]);
+    const [data, cal] = await Promise.all([app.api(`colors?${q}`), app.api(`calibration?plate=${seg(plate)}`)]);
     if (plate !== app.state.plate) return;  // the plate changed while loading
     ui.data = data;
     ui.cal = cal;
@@ -164,7 +168,7 @@ function draw(app) {
   if (paint.status === "reading") state = `<p class="muted">Reading the model's paint…</p>`;
   else if (paint.status === "error") state = `<p class="error">${esc(paint.error)}</p>`;
   if (!base) state += `<p class="muted">This plate is empty in the project: nothing to color.</p>`;
-  else if (base.status === "error") state += `<p class="error">Plate ${base.plate} couldn't be sliced: ${esc(base.error || "")}</p>`;
+  else if (base.status === "error") state += `<p class="error">Plate ${esc(base.plate)} couldn't be sliced: ${esc(base.error || "")}</p>`;
   else if (!usable(base)) state += `<p class="muted">Slicing the plate with its current settings. Where the plastic goes appears when it's done.</p>`;
   const single = pr && painted < 2 && ui.an && used < 2;
   if (single) state = `<p>This plate prints with one filament, so there's nothing to change here. The Colors tab is for plates painted in several filaments.</p>`;
@@ -195,13 +199,13 @@ function drawPlastic(app, base) {
       return `<tr>
         <td class="mc-fname">${filamentLabel(app, x.slot)}${x.slot === coreSlot ? ` <span class="tag" title="The objects on this plate are made of this filament">core</span>` : ""}</td>
         <td class="mc-barcell"><div class="mc-bar" role="img" aria-label="${esc(label)}" title="${esc(label)}">
-          <span class="mc-seg part" style="width:${w(x.part_g)};--c:${esc(x.colour || "#ccc")}"></span>
-          <span class="mc-seg tower" style="width:${w(x.tower_g)};--c:${esc(x.colour || "#ccc")}"></span>
-          <span class="mc-seg support" style="width:${w(x.support_g + (x.other_g || 0))};--c:${esc(x.colour || "#ccc")}"></span></div>
+          <span class="mc-seg part" style="width:${w(x.part_g)};--c:${safeColor(x.colour)}"></span>
+          <span class="mc-seg tower" style="width:${w(x.tower_g)};--c:${safeColor(x.colour)}"></span>
+          <span class="mc-seg support" style="width:${w(x.support_g + (x.other_g || 0))};--c:${safeColor(x.colour)}"></span></div>
           <div class="mc-barnums">${g2(x.part_g)} in the part · ${g2(x.tower_g)} on the tower${x.support_g > 0.005 ? ` · ${g2(x.support_g)} supports` : ""}</div></td>
         <td><strong>${g2(x.grams)}</strong></td>
         <td>${share[x.slot] != null ? `${Math.round(100 * share[x.slot])}%` : "–"}</td>
-        <td title="Layers ${x.first_layer}–${x.last_layer}">${x.layers}</td></tr>`;
+        <td title="Layers ${esc(x.first_layer)}–${esc(x.last_layer)}">${esc(x.layers)}</td></tr>`;
     }).join("");
     const tower = f.tower_g || 0;
     box.innerHTML = `<h2 id="mc-plastic-h">Where the plastic goes</h2>
@@ -278,7 +282,7 @@ function card(app, key, base) {
   else body = `<p class="small">${tries(app, key)}</p>`;
   const valueSkips = skipped.filter((s) => s.value != null);
   if (valueSkips.length) body += `<p class="muted small">${valueSkips.map((s) => `${valueLabel(app, key, s.value)} left out: ${esc(s.why)}.`).join(" ")}</p>`;
-  const include = k.off_by_default ? `<label class="check mc-include"><input type="checkbox" data-include="${key}" ${ui.include.has(key) ? "checked" : ""}> Measure it too
+  const include = k.off_by_default ? `<label class="check mc-include"><input type="checkbox" data-include="${esc(key)}" ${ui.include.has(key) ? "checked" : ""}> Measure it too
     <span class="muted small">${esc(k.off_by_default)}</span></label>` : "";
   return `<article class="mc-card" id="mc-card-${key.replace(/[^\w]/g, "")}">
     <figure class="mc-pic" aria-hidden="true">${picture(app, key, effects, base)}</figure>
@@ -336,7 +340,8 @@ function optionsTable(app, key, effects, base) {
       const st = { queued: "waiting to slice", slicing: "slicing…", analysing: "reading the G-code…", error: `failed: ${e.error || ""}`, cancelled: "stopped" }[e.status] || e.status;
       cells = `<td colspan="4" class="muted">${esc(st)}</td>`;
     }
-    const at = key === CORE ? ` <span class="muted small">at ${e.with[DEPTH]} mm</span>` : key === INTERLOCK ? ` <span class="muted small">with ${e.with[DEPTH]} mm depth</span>` : "";
+    const depth = esc((e.with || {})[DEPTH]);
+    const at = key === CORE ? ` <span class="muted small">at ${depth} mm</span>` : key === INTERLOCK ? ` <span class="muted small">with ${depth} mm depth</span>` : "";
     return `<tr class="${e.measured && !e.helps ? "muted" : ""}"><td class="mc-v">${valueLabel(app, key, e.value)}${at}</td>${cells}<td class="mc-t">${testState(e)}</td></tr>`;
   }).join("");
   const now = bm ? `<tr class="mc-nowrow"><td class="mc-v">now</td><td>${fmtTime(bm.total_s)}</td><td>${g2(bm.grams)}</td><td>${g2(bm.tower_g)}</td><td>${(bm.tool_changes ?? 0).toLocaleString()}</td><td></td></tr>` : "";
@@ -345,11 +350,12 @@ function optionsTable(app, key, effects, base) {
 
 // ---- pictures ---------------------------------------------------------------------------
 
+// A slot's color, checked: what the pictures and the canvases draw with
 function colourOf(slot) {
   const f = (ui.an && ui.an.filament && ui.an.filament.filaments || []).find((x) => x.slot === slot);
-  if (f && f.colour) return f.colour;
+  if (f && f.colour) return safeColor(f.colour);
   const p = (window.slicerApp.state.project.filaments || []).find((x) => x.slot === slot);
-  return (p && p.colour) || "#bbb";
+  return safeColor(p && p.colour);
 }
 
 function picture(app, key, effects, base) {
@@ -375,7 +381,7 @@ function picture(app, key, effects, base) {
     const cands = [ctx.base, ...(ctx.base_candidates || []).filter((s) => s !== ctx.base)].filter(Boolean).slice(0, 2);
     const share = Object.fromEntries(((pr && pr.by_filament) || []).map((x) => [x.slot, x.share]));
     return cands.map((s) => `<div class="mc-pic-col">${depthSvg(surf.filter((c) => c !== colourOf(s)), colourOf(s), 2)}
-      <figcaption>core ${s}${share[s] != null ? `, ${Math.round(100 * share[s])}% of the surface` : ""}</figcaption></div>`).join("") +
+      <figcaption>core ${esc(s)}${share[s] != null ? `, ${Math.round(100 * share[s])}% of the surface` : ""}</figcaption></div>`).join("") +
       `<figcaption class="mc-cap">Paint in the core's own color merges with the core</figcaption>`;
   }
   if (key === PRIME) {
@@ -401,18 +407,18 @@ function depthSvg(colors, core, depth) {
   const wedges = colors.map((c, i) => {
     const a0 = (2 * Math.PI * i) / n - Math.PI / 2, a1 = (2 * Math.PI * (i + 1)) / n - Math.PI / 2;
     const p = (a) => `${(cx + rx * Math.cos(a)).toFixed(1)} ${(cy + ry * Math.sin(a)).toFixed(1)}`;
-    return `<path d="M${cx} ${cy} L${p(a0)} A${rx} ${ry} 0 ${a1 - a0 > Math.PI ? 1 : 0} 1 ${p(a1)} Z" fill="${esc(c)}"/>`;
+    return `<path d="M${cx} ${cy} L${p(a0)} A${rx} ${ry} 0 ${a1 - a0 > Math.PI ? 1 : 0} 1 ${p(a1)} Z" fill="${safeColor(c)}"/>`;
   }).join("");
-  const skin = depth ? `<ellipse cx="${cx}" cy="${cy}" rx="${rx - 12}" ry="${ry - 12}" fill="${esc(core)}"/>` : "";
-  const label = depth ? `${depth} mm skin` : "no limit";
+  const skin = depth ? `<ellipse cx="${cx}" cy="${cy}" rx="${rx - 12}" ry="${ry - 12}" fill="${safeColor(core)}"/>` : "";
+  const label = depth ? `${Number(depth)} mm skin` : "no limit";
   return `<svg class="mc-svg" viewBox="0 0 ${W} ${H + 14}" width="${W}" height="${H + 14}">${plateRect(W, H)}${wedges}${skin}
     <ellipse cx="${cx}" cy="${cy}" rx="${rx}" ry="${ry}" fill="none" stroke="currentColor" stroke-opacity=".35"/>
     <text x="${cx}" y="${H + 10}" text-anchor="middle">${label}</text></svg>`;
 }
 
 function towerSvg(colors, crossed = false) {
-  const stripes = colors.map((c, i) => `<rect x="62" y="${10 + i * 12}" width="34" height="12" fill="${esc(c)}"/>`).join("");
-  const part = `<path d="M8 76 Q14 22 34 16 Q54 22 54 76 Z" fill="${esc(colors[colors.length - 1])}" opacity=".9"/>`;
+  const stripes = colors.map((c, i) => `<rect x="62" y="${10 + i * 12}" width="34" height="12" fill="${safeColor(c)}"/>`).join("");
+  const part = `<path d="M8 76 Q14 22 34 16 Q54 22 54 76 Z" fill="${safeColor(colors[colors.length - 1])}" opacity=".9"/>`;
   const cross = crossed ? `<line x1="56" y1="6" x2="102" y2="80" stroke="var(--bad)" stroke-width="3"/>` : "";
   return `<svg class="mc-svg" viewBox="0 0 110 98" width="110" height="98">${plateRect(110, 84)}${part}${stripes}
     <rect x="62" y="10" width="34" height="${colors.length * 12}" fill="none" stroke="currentColor" stroke-opacity=".35"/>${cross}
@@ -423,7 +429,7 @@ function towerBars(rows, core) {
   const max = Math.max(...rows.map(([, p, t]) => (p || 0) + (t || 0)), 1);
   const w = (v) => `${(100 * (v || 0)) / max}%`;
   return `<div class="mc-tb">${rows.map(([label, p, t]) => `<div class="mc-tb-row"><span class="small">${esc(label)}</span>
-    <span class="mc-bar"><span class="mc-seg part" style="width:${w(p)};--c:${esc(core)}"></span><span class="mc-seg tower" style="width:${w(t)};--c:${esc(core)}"></span></span>
+    <span class="mc-bar"><span class="mc-seg part" style="width:${w(p)};--c:${safeColor(core)}"></span><span class="mc-seg tower" style="width:${w(t)};--c:${safeColor(core)}"></span></span>
     <span class="small muted">tower ${g2(t)}</span></div>`).join("")}</div>
     <figcaption class="mc-cap">Plastic in the part and on the tower, as sliced</figcaption>`;
 }
@@ -431,16 +437,16 @@ function towerBars(rows, core) {
 function interlockSvg(skin, core) {
   const rows = Array.from({ length: 6 }, (_, i) => {
     const d = i % 2 ? 18 : 34;
-    return `<rect x="10" y="${8 + i * 11}" width="${d}" height="10" fill="${esc(skin)}"/><rect x="${10 + d}" y="${8 + i * 11}" width="${80 - d}" height="10" fill="${esc(core)}"/>`;
+    return `<rect x="10" y="${8 + i * 11}" width="${d}" height="10" fill="${safeColor(skin)}"/><rect x="${10 + d}" y="${8 + i * 11}" width="${80 - d}" height="10" fill="${safeColor(core)}"/>`;
   }).join("");
   return `<svg class="mc-svg" viewBox="0 0 110 90" width="110" height="90">${plateRect(110, 76)}${rows}<text x="12" y="86">surface</text><text x="98" y="86" text-anchor="end">inside</text></svg>`;
 }
 
 function wallsSvg(core) {
-  const ribs = [0, 1, 2, 3].map((i) => `<rect x="${6 + i * 12}" y="22" width="4" height="36" fill="${esc(core)}"/>`).join("");
+  const ribs = [0, 1, 2, 3].map((i) => `<rect x="${6 + i * 12}" y="22" width="4" height="36" fill="${safeColor(core)}"/>`).join("");
   return `<svg class="mc-svg" viewBox="0 0 110 90" width="110" height="90">${plateRect(110, 70)}
-    <rect x="6" y="22" width="40" height="36" fill="none" stroke="${esc(core)}" stroke-width="3"/>${ribs}
-    <rect x="62" y="22" width="40" height="36" fill="none" stroke="${esc(core)}" stroke-width="3"/>
+    <rect x="6" y="22" width="40" height="36" fill="none" stroke="${safeColor(core)}" stroke-width="3"/>${ribs}
+    <rect x="62" y="22" width="40" height="36" fill="none" stroke="${safeColor(core)}" stroke-width="3"/>
     <text x="26" y="78" text-anchor="middle">ribbed</text><text x="82" y="78" text-anchor="middle">plain</text></svg>`;
 }
 
@@ -497,11 +503,11 @@ function paintLayer(canvas, d, bb, an) {
   const s = Math.min(w / ((x1 - x0) * 1.08 || 1), h / ((y1 - y0) * 1.08 || 1));
   const ox = w / 2 - ((x0 + x1) / 2) * s, oy = h / 2 + ((y0 + y1) / 2) * s;
   const colours = {};
-  for (const f of (an.filament && an.filament.filaments) || []) colours[f.slot - 1] = f.colour || "#ccc";
+  for (const f of (an.filament && an.filament.filaments) || []) colours[f.slot - 1] = safeColor(f.colour);
   g.lineCap = "round";
   for (let i = 0; i < d.nExt; i++) {
     const o = i * d.stride;
-    g.strokeStyle = colours[d.ext[o + 10]] || "#ccc";
+    g.strokeStyle = colours[d.ext[o + 10]] || safeColor(null);
     g.lineWidth = Math.max(0.6, d.ext[o + 4] * s);
     g.beginPath();
     g.moveTo(d.ext[o] * s + ox, oy - d.ext[o + 1] * s);
@@ -521,7 +527,7 @@ function drawMeasure(app, base) {
     if (!plan) {
       const p = d.preview || {};
       const plan_ = !p.ready ? esc(p.message || "") :
-        p.candidates ? `It will slice this plate ${p.candidates} times, one adjustment value at a time, then once or twice more with the best values together` +
+        p.candidates ? `It will slice this plate ${Number(p.candidates)} times, one adjustment value at a time, then once or twice more with the best values together` +
           (p.per_slice_s ? `: about ${fmtTime(p.per_slice_s)} per ${term("slice")}, ${fmtTime(p.estimate_s)} at most in all` : "") +
           `. Slices it has already made cost nothing, and it carries on in the background.`
           : "None of the adjustments applies to this plate.";
@@ -537,7 +543,7 @@ function drawMeasure(app, base) {
     for (const b of box.querySelectorAll("[data-act]")) b.onclick = () => {
       const a = b.dataset.act;
       if (a === "delete" && !window.confirm("Delete this measuring plan? Its slices stay in the cache, so measuring again is quick.")) return;
-      act(app, a === "delete" ? `colors/${plan.id}` : `colors/${plan.id}/${a}`, a === "delete" ? "DELETE" : "POST");
+      act(app, a === "delete" ? `colors/${seg(plan.id)}` : `colors/${seg(plan.id)}/${seg(a)}`, a === "delete" ? "DELETE" : "POST");
     };
     for (const b of box.querySelectorAll("[data-compare]")) b.onclick = () => compare(app, b.dataset.compare);
     for (const b of box.querySelectorAll("[data-save]")) b.onclick = async () => {
@@ -569,7 +575,7 @@ async function act(app, path, method, body) {
 }
 
 function progress(plan) {
-  const [md, mt] = plan.progress.measure, [cd, ct] = plan.progress.combine;
+  const [md, mt] = plan.progress.measure.map(Number), [cd, ct] = plan.progress.combine.map(Number);
   const order = ["baseline", "measure", "combine", "done"];
   const at = order.indexOf(plan.stage);
   const step = (label, i, done, total, detail) => {
@@ -607,7 +613,7 @@ function recommendation(app, plan, base) {
   if (alt && (!rec || alt.run_id !== rec.run_id)) {
     const needs = plan.effects.filter((e) => !e.proven && alt.changes.some((c) => c.key === e.key && String(c.value) === String(e.value)));
     const list = needs.map((e) => `${esc(ui.data.knobs[e.key].label.toLowerCase())} ${valueLabel(app, e.key, e.value)}` +
-      (e.key === CORE ? ` at ${e.with[DEPTH]} mm` : ""));
+      (e.key === CORE ? ` at ${esc((e.with || {})[DEPTH])} mm` : ""));
     html += resultCard(app, alt, bm, "Possible after test prints", false,
       list.length ? `Needs a ${term("test print")} of ${list.join(" and ")}.` : "");
   }
@@ -632,13 +638,13 @@ function resultCard(app, r, bm, title, primary, note = "") {
     <ul class="opt-changes">${changes}</ul>
     ${note ? `<p class="small">${note}</p>` : ""}
     ${done ? `<div class="d-actions">
-      <button type="button" class="${primary ? "primary" : "ghost"}" data-compare="${r.run_id}">Compare with current, layer by layer</button>
-      <button type="button" class="ghost" data-save="${r.run_id}">Save as .3mf</button></div>` : ""}
+      <button type="button" class="${primary ? "primary" : "ghost"}" data-compare="${esc(r.run_id)}">Compare with current, layer by layer</button>
+      <button type="button" class="ghost" data-save="${esc(r.run_id)}">Save as .3mf</button></div>` : ""}
     <p class="muted small">Measured by slicing. The saved file is byte for byte the one that was sliced.</p></section>`;
 }
 
 async function compare(app, runId) {
-  await app.api(`runs/${runId}/pin`, { method: "POST", body: { pinned: true } });
+  await app.api(`runs/${seg(runId)}/pin`, { method: "POST", body: { pinned: true } });
   await app.poll();
   const base = baseline(app);
   app.state.A = base ? base.id : app.state.A;
@@ -668,21 +674,21 @@ function drawTests(app) {
     const box = $("mc-records");
     if (!cal.records.length) { box.innerHTML = `<p class="muted small">No test results recorded for ${esc(cal.printer)} yet.</p>`; return; }
     const what = (r) => (r.kind === "color_depth" ? "Color depth" : "Prime volume");
-    const result = (r) => ({ good: "looks right", shows_core: "core shows through", bad: r.kind === "prime_volume" ? "smears or gaps" : "doesn't look right" }[r.verdict] || r.verdict);
+    const result = (r) => ({ good: "looks right", shows_core: "core shows through", bad: r.kind === "prime_volume" ? "smears or gaps" : "doesn't look right" }[r.verdict] || esc(r.verdict));
     const fil = (lab, slot) => (slot ? filamentLabel(app, slot, true) : lab ? `${swatch(lab.colour)}<span class="muted">${esc(lab.name || "")}</span>` : "?");
     box.innerHTML = `<h3>Recorded on ${esc(cal.printer)}</h3><div class="chart"><table class="table mc-recs">
       <tr><th>Date</th><th>Test</th><th>Color</th><th>Over core</th><th>Value</th><th>Result</th><th>Note</th><th></th></tr>
       ${cal.records.map((r) => `<tr><td>${esc(r.date)}</td><td>${what(r)}</td>
         <td>${fil(r.labels && r.labels.surface, r.surface_slot)}</td>
         <td>${r.kind === "color_depth" ? fil(r.labels && r.labels.base, r.base_slot) : "–"}</td>
-        <td>${r.value} ${r.kind === "color_depth" ? "mm" : "mm³"}</td>
+        <td>${esc(r.value)} ${r.kind === "color_depth" ? "mm" : "mm³"}</td>
         <td class="${r.verdict === "good" ? "good" : "bad"}">${result(r)}</td><td>${esc(r.note || "")}</td>
         <td><button type="button" class="link" data-del="${esc(r.id)}" aria-label="Delete this result">Delete</button></td></tr>`).join("")}
       </table></div>
       <p class="muted small">Colors from other projects show their filament's name: a filament counts as the same when its preset and color match.</p>`;
     for (const b of box.querySelectorAll("[data-del]")) b.onclick = async () => {
       if (!window.confirm("Delete this test result? Recommendations that rely on it will be measured again without it.")) return;
-      await app.api(`calibration/${b.dataset.del}`, { method: "DELETE" });
+      await app.api(`calibration/${seg(b.dataset.del)}`, { method: "DELETE" });
       ui.sigs = {};
       refresh(app);
     };
@@ -691,7 +697,7 @@ function drawTests(app) {
 
 function slotOptions(app, selected, exclude = []) {
   return filaments(app).filter((f) => !exclude.includes(f.slot)).map((f) =>
-    `<option value="${f.slot}" ${f.slot === selected ? "selected" : ""}>${f.slot} · ${esc(f.name || "")} ${esc(f.colour || "")}</option>`).join("");
+    `<option value="${esc(f.slot)}" ${f.slot === selected ? "selected" : ""}>${esc(f.slot)} · ${esc(f.name || "")} ${esc(f.colour || "")}</option>`).join("");
 }
 
 function buildForms(app) {
@@ -706,15 +712,15 @@ function buildForms(app) {
       <div class="mc-fields">
         <label class="field"><span>Core filament</span><select id="mc-core">${slotOptions(app, core)}</select></label>
         <fieldset class="field"><legend>Colors to test over it (one height zone each, up to 4)</legend>
-          <div class="mc-checks" id="mc-surfaces">${fils.map((f) => `<label class="check"><input type="checkbox" value="${f.slot}" aria-label="Filament ${f.slot}" ${surfaces.has(f.slot) ? "checked" : ""}>${swatch(f.colour)}${f.slot}</label>`).join("")}</div></fieldset>
+          <div class="mc-checks" id="mc-surfaces">${fils.map((f) => `<label class="check"><input type="checkbox" value="${esc(f.slot)}" aria-label="Filament ${esc(f.slot)}" ${surfaces.has(f.slot) ? "checked" : ""}>${swatch(f.colour)}${esc(f.slot)}</label>`).join("")}</div></fieldset>
         <fieldset class="field"><legend>Columns: one per color depth</legend>
-          <div class="mc-checks" id="mc-depths">${t.depths.map((d) => `<label class="check"><input type="checkbox" value="${d}" checked>${d ? `${d} mm` : "no limit"}</label>`).join("")}</div></fieldset>
+          <div class="mc-checks" id="mc-depths">${t.depths.map((d) => `<label class="check"><input type="checkbox" value="${esc(d)}" checked>${d ? `${esc(d)} mm` : "no limit"}</label>`).join("")}</div></fieldset>
         <label class="field"><span>${cap("prime volume")} for this print</span><select id="mc-prime">
           <option value="">As in the project${ui.data.context && ui.data.context.current[PRIME] ? ` (${esc(ui.data.context.current[PRIME])} mm³)` : ""}</option>
           ${["30", "20", "15", "10"].map((v) => `<option value="${v}">${v} mm³</option>`).join("")}</select></label>
       </div>
     </div>
-    <p class="muted small">Upright columns, ${t.column_mm[0]} × ${t.column_mm[1]} mm, ${t.zone_mm} mm tall per color, with bands 8, 2 and 1 mm wide.
+    <p class="muted small">Upright columns, ${esc(t.column_mm[0])} × ${esc(t.column_mm[1])} mm, ${esc(t.zone_mm)} mm tall per color, with bands 8, 2 and 1 mm wide.
       Thin lines at one end count each column's millimeters. Built from this project's printer, process and filaments.</p>
     <div class="d-actions"><button type="submit" class="primary" id="mc-make-go">Make the test plate…</button></div>
     <p id="mc-make-out" class="small" role="status"></p>`;
@@ -765,7 +771,7 @@ function buildForms(app) {
       <button type="button" role="radio" aria-checked="true" data-kind="color_depth">${cap("color depth")}</button>
       <button type="button" role="radio" aria-checked="false" data-kind="prime_volume">${cap("prime volume")}</button></div></fieldset>
     <fieldset class="field"><legend>Color (tick every color that showed the same)</legend>
-      <div class="mc-checks" id="mc-rec-surf">${fils.map((f) => `<label class="check"><input type="checkbox" value="${f.slot}" aria-label="Filament ${f.slot}" ${surfaces.has(f.slot) ? "checked" : ""}>${swatch(f.colour)}${f.slot}</label>`).join("")}</div></fieldset>
+      <div class="mc-checks" id="mc-rec-surf">${fils.map((f) => `<label class="check"><input type="checkbox" value="${esc(f.slot)}" aria-label="Filament ${esc(f.slot)}" ${surfaces.has(f.slot) ? "checked" : ""}>${swatch(f.colour)}${esc(f.slot)}</label>`).join("")}</div></fieldset>
     <label class="field" id="mc-rec-base-l"><span>Over the core</span><select id="mc-rec-base">${slotOptions(app, core)}</select></label>
     <label class="field"><span id="mc-rec-v-l">Shallowest depth that looked right</span><select id="mc-rec-v"></select></label>
     <fieldset class="field"><legend>Result</legend><div class="mc-checks" id="mc-rec-verdict"></div></fieldset>
@@ -819,17 +825,17 @@ function plateSvg(colors, core, depths) {
   const W = 230, cols = depths.length || 1;
   const top = depths.map((d, i) => {
     const y = 14 + i * 26;
-    const lines = Array.from({ length: d }, (_, k) => `<rect x="${22 + k * 6}" y="${y - 9}" width="3" height="18" fill="${esc(colors[0] || "#eee")}"/>`).join("");
-    return `<ellipse cx="50" cy="${y}" rx="36" ry="10" fill="${esc(core)}"/>${lines}
-      <rect x="58" y="${y - 9}" width="12" height="18" fill="${esc(colors[0] || "#eee")}" opacity=".95"/>
-      <text x="94" y="${y + 4}">${d ? `${d} mm` : "no limit"}</text>`;
+    const lines = Array.from({ length: d }, (_, k) => `<rect x="${22 + k * 6}" y="${y - 9}" width="3" height="18" fill="${safeColor(colors[0], "#eeeeee")}"/>`).join("");
+    return `<ellipse cx="50" cy="${y}" rx="36" ry="10" fill="${safeColor(core)}"/>${lines}
+      <rect x="58" y="${y - 9}" width="12" height="18" fill="${safeColor(colors[0], "#eeeeee")}" opacity=".95"/>
+      <text x="94" y="${y + 4}">${d ? `${Number(d)} mm` : "no limit"}</text>`;
   }).join("");
   const zones = colors.slice(0, 4);
   const zh = 64 / Math.max(1, zones.length);
   const side = zones.map((c, i) => {
     const y = 78 - (i + 1) * zh;
-    return `<rect x="150" y="${y}" width="64" height="${zh}" fill="${esc(core)}"/>
-      <rect x="172" y="${y}" width="16" height="${zh}" fill="${esc(c)}"/><rect x="194" y="${y}" width="5" height="${zh}" fill="${esc(c)}"/><rect x="204" y="${y}" width="3" height="${zh}" fill="${esc(c)}"/>`;
+    return `<rect x="150" y="${y}" width="64" height="${zh}" fill="${safeColor(core)}"/>
+      <rect x="172" y="${y}" width="16" height="${zh}" fill="${safeColor(c)}"/><rect x="194" y="${y}" width="5" height="${zh}" fill="${safeColor(c)}"/><rect x="204" y="${y}" width="3" height="${zh}" fill="${safeColor(c)}"/>`;
   }).join("");
   const h = Math.max(96, 14 + cols * 26);
   return `<svg class="mc-svg" viewBox="0 0 ${W} ${h}" width="${W}" height="${h}">${plateRect(W, h - 12)}${top}${side}

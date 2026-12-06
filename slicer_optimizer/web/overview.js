@@ -1,7 +1,7 @@
 // The Overview tab: what this file is and what it's tuned for. The file is sliced as it is and
 // with its tuning put back to Bambu's default process for the printer; the two are compared.
 import { fmtTime, fmtDelta } from "./charts.js";
-import { escapeHtml as esc } from "./opener.js";
+import { escapeHtml as esc, safeColor, seg } from "./shared.js";
 
 const ui = { data: null, plate: null, timer: null, sig: null, keptOpen: false };
 const $ = (id) => document.getElementById(id);
@@ -50,7 +50,7 @@ async function render(app) {
 
 async function load(app) {
   try {
-    ui.data = await app.api(`overview?plate=${app.state.plate}`);
+    ui.data = await app.api(`overview?plate=${seg(app.state.plate)}`);
   } catch (e) {
     $("ov").innerHTML = `<p class="error">${esc(e.message)}</p>`;
     return;
@@ -69,7 +69,7 @@ function draw(app) {
   const go = $("ov-explain");
   if (go) go.onclick = async () => {
     go.disabled = true;
-    ui.data = await app.api(`overview/explain?plate=${app.state.plate}`, { method: "POST" });
+    ui.data = await app.api(`overview/explain?plate=${seg(app.state.plate)}`, { method: "POST" });
     draw(app);
   };
   const box = document.querySelector(".ov-kept");
@@ -79,7 +79,7 @@ function draw(app) {
 // Bambu Studio records which settings a project changed from its preset; files saved by its
 // window carry an exact record. Files made other ways (its command line, other tools) may not.
 function recordWarning(d) {
-  const n = d.unrecorded.length;
+  const n = Number(d.unrecorded.length);
   if (n < 5) return "";
   return `<p class="ov-warn" role="note">${n} settings in this file differ from ${esc(d.process || "its preset")} without being recorded as changes
     (${esc(d.unrecorded.slice(0, 4).join(", "))}${n > 4 ? ", …" : ""}). It was probably not saved by Bambu Studio's window, so they're compared by value below,
@@ -117,7 +117,7 @@ function verdictCard(d) {
   if (!c) {
     const st = (s, err) => (s === "done" ? "sliced" : s === "error" ? `failed: ${esc(err || "")}` : s ? `${esc(s)}…` : "waiting…");
     return `<section class="opt-card ov-verdict"><h2>Measuring what it's tuned for</h2>
-      <p>Slicing the file as it is, and with its ${d.tuning_changes} tuning change${d.tuning_changes === 1 ? "" : "s"} put back to ${ref}, the default for this printer.</p>
+      <p>Slicing the file as it is, and with its ${Number(d.tuning_changes)} tuning change${d.tuning_changes === 1 ? "" : "s"} put back to ${ref}, the default for this printer.</p>
       <ul class="small muted ov-status"><li>This file: ${st(d.base.status)}</li><li>Bambu's default: ${st(d.ref.status, d.ref.error)}</li></ul></section>`;
   }
   const v = c.verdict;
@@ -163,8 +163,8 @@ function qualityTable(q) {
 function aboutFile(d) {
   const ch = d.characteristics;
   const g = d.base.goals;
-  const fil = ch.filaments.map((f) => `<span class="ov-fil"><span class="ov-swatch" style="background:${esc(f.colour || "transparent")}"></span>${esc(f.name || `slot ${f.slot}`)}</span>`).join(" ");
-  const objs = ch.objects.map((o) => `${esc(o.name)}${o.copies > 1 ? ` ×${o.copies}` : ""}${o.modifiers ? ` <span class="muted">(${o.modifiers} part${o.modifiers === 1 ? "" : "s"} with own settings)</span>` : ""}`).join(", ");
+  const fil = ch.filaments.map((f) => `<span class="ov-fil"><span class="ov-swatch" style="background:${safeColor(f.colour, "transparent")}"></span>${esc(f.name || `slot ${f.slot}`)}</span>`).join(" ");
+  const objs = ch.objects.map((o) => `${esc(o.name)}${o.copies > 1 ? ` ×${Number(o.copies)}` : ""}${o.modifiers ? ` <span class="muted">(${Number(o.modifiers)} part${o.modifiers === 1 ? "" : "s"} with own settings)</span>` : ""}`).join(", ");
   const preset = ch.process === ch.default_process ? `${esc(ch.process)} <span class="muted">(the printer's default)</span>`
     : `${esc(ch.process || "?")} <span class="muted">(the printer's default is ${esc(ch.default_process || "?")})</span>`;
   const off = (v) => !v || /^(off|none|no ironing|disable)/i.test(v);
@@ -242,7 +242,7 @@ function kept(d) {
 }
 
 async function compare(app, runId) {
-  await app.api(`runs/${runId}/pin`, { method: "POST", body: { pinned: true } });
+  await app.api(`runs/${seg(runId)}/pin`, { method: "POST", body: { pinned: true } });
   await app.poll();
   const base = app.state.runs.find((r) => r.plate === app.state.plate && r.kind === "baseline");
   app.state.A = base ? base.id : app.state.A;

@@ -3,10 +3,27 @@
 // clearances) are measured as sliced; stiffness is compared between A and B.
 import { featureColor } from "./colors.js";
 import { parseLayer } from "./layerview.js";
+import { escapeHtml as esc, seg } from "./shared.js";
 
 const ui = { axis: "x", at: null, exag: "auto", plate: null, view: null, data: {} };
 
 function fmtMm(v) { return `${v.toFixed(2)} mm`; }
+
+// What the pointer is over in the section, as the tooltip's markup: a bead (its feature is a tag
+// from the G-code, so it is escaped) or the gap between two stretches of material.
+export function sectionTip(sec, layer, u) {
+  const hit = layer.spans.find(([a, b]) => u >= a && u <= b);
+  if (hit) {
+    return `<strong>${esc(sec.features[hit[2]] ?? "Unknown")}</strong><br>layer ${esc(layer.index)}, z ${layer.z.toFixed(2)}<br>` +
+      `${fmtMm(hit[1] - hit[0])} wide, from ${hit[0].toFixed(2)} to ${hit[1].toFixed(2)}`;
+  }
+  const solid = union(layer.spans);
+  const left = solid.filter(([, b]) => b <= u).pop();
+  const right = solid.find(([a]) => a >= u);
+  if (!left || !right) return null;
+  return `<strong>Gap ${fmtMm(right[0] - left[1])}</strong> as sliced<br>layer ${esc(layer.index)}, z ${layer.z.toFixed(2)}<br>` +
+    `from ${left[1].toFixed(2)} to ${right[0].toFixed(2)}`;
+}
 
 function start(app) {
   const section = app.registerTab("section", "Section", () => render(app));
@@ -59,7 +76,7 @@ async function render(app) {
   document.getElementById("s-pos-out").textContent = `${ui.axis} = ${ui.at.toFixed(2)} mm`;
   // top view of the biggest layer, to place the cut
   const big = aa.layers.reduce((best, l) => (l.bbox && (!best || area(l) > area(best)) ? l : best), null);
-  ui.mapLayer = big ? parseLayer(await app.api(`runs/${a.id}/layer/${big.index}`)) : null;
+  ui.mapLayer = big ? parseLayer(await app.api(`runs/${seg(a.id)}/layer/${seg(big.index)}`)) : null;
   ui.mapFeatures = aa.features;
   ui.mapBbox = bb;
   drawMap(app);
@@ -103,7 +120,7 @@ function drawMap(app) {
 async function load(app) {
   const runs = [app.runById(app.state.A), app.runById(app.state.B)].filter((r) => r && r.status === "done");
   ui.data = {};
-  for (const r of runs) ui.data[r.id] = await app.api(`runs/${r.id}/section?axis=${ui.axis}&at=${ui.at}`);
+  for (const r of runs) ui.data[r.id] = await app.api(`runs/${seg(r.id)}/section?axis=${seg(ui.axis)}&at=${seg(ui.at)}`);
   ui.view = null;
   draw(app);
 }
@@ -120,7 +137,7 @@ function union(spans) {
 function draw(app) {
   const panes = document.getElementById("s-panes");
   const runs = [app.runById(app.state.A), app.runById(app.state.B)].filter((r) => r && ui.data[r.id]);
-  panes.innerHTML = runs.map((r, k) => `<figure class="s-pane"><figcaption>${k ? "B" : "A"}: ${r.label}</figcaption><canvas data-run="${r.id}"></canvas></figure>`).join("");
+  panes.innerHTML = runs.map((r, k) => `<figure class="s-pane"><figcaption>${k ? "B" : "A"}: ${esc(r.label)}</figcaption><canvas data-run="${esc(r.id)}"></canvas></figure>`).join("");
   const all = runs.map((r) => ui.data[r.id]);
   let lo = Infinity, hi = -Infinity, ztop = 0;
   for (const s of all) for (const l of s.layers) {
@@ -177,16 +194,9 @@ function attach(canvas, sec, ztop, app) {
     const z = (h - 12 - (ev.clientY - r.top)) / sz;
     const layer = sec.layers.find((l) => z <= l.z && z > l.z - l.h);
     if (!layer) { tip.hidden = true; return; }
-    const hit = layer.spans.find(([a, b]) => u >= a && u <= b);
-    if (hit) {
-      tip.innerHTML = `<strong>${sec.features[hit[2]]}</strong><br>layer ${layer.index}, z ${layer.z.toFixed(2)}<br>${fmtMm(hit[1] - hit[0])} wide, from ${hit[0].toFixed(2)} to ${hit[1].toFixed(2)}`;
-    } else {
-      const solid = union(layer.spans);
-      const left = solid.filter(([, b]) => b <= u).pop();
-      const right = solid.find(([a]) => a >= u);
-      if (!left || !right) { tip.hidden = true; return; }
-      tip.innerHTML = `<strong>Gap ${fmtMm(right[0] - left[1])}</strong> as sliced<br>layer ${layer.index}, z ${layer.z.toFixed(2)}<br>from ${left[1].toFixed(2)} to ${right[0].toFixed(2)}`;
-    }
+    const html = sectionTip(sec, layer, u);
+    if (!html) { tip.hidden = true; return; }
+    tip.innerHTML = html;
     tip.style.left = `${ev.clientX + 14}px`; tip.style.top = `${ev.clientY + 14}px`; tip.hidden = false;
   });
   canvas.addEventListener("mouseleave", () => { tip.hidden = true; });

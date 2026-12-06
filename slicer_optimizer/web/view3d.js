@@ -1,6 +1,7 @@
 // 3D view of a run's toolpaths. three.js comes from cdn.jsdelivr.net and is only
 // loaded when this tab opens, so the rest of the app works offline.
 import { featureColor } from "./colors.js";
+import { seg } from "./shared.js";
 
 const ui = { three: null, scene: null, camera: null, renderer: null, controls: null, lines: null, seams: null,
              runId: null, layerStarts: [], lo: 1, hi: null, which: "A", showSeams: false };
@@ -84,7 +85,7 @@ async function render(app) {
   if (ui.runId === run.id) { frame(); return; }
   ui.runId = run.id;
   note.textContent = "Loading toolpaths…";
-  const [buf, an] = await Promise.all([app.api(`runs/${run.id}/bundle`), app.analysisOf(run)]);
+  const [buf, an] = await Promise.all([app.api(`runs/${seg(run.id)}/bundle`), app.analysisOf(run)]);
   const { THREE } = ui.three;
   const head = new DataView(buf);
   const stride = (an.ext_fields || []).length || 11;   // floats per extrusion segment

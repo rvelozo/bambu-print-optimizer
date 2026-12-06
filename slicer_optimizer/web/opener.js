@@ -1,5 +1,6 @@
 // Opening projects from any page: the macOS Open dialog, a pasted path, or a dropped file.
 // Also the Quit button, which stops the whole app (every open project).
+import { escapeHtml, seg } from "./shared.js";
 
 export async function call(path, opts = {}) {
   const res = await fetch(`/api/${path}`, {
@@ -12,7 +13,7 @@ export async function call(path, opts = {}) {
   return data;
 }
 
-export const projectUrl = (id) => `/p/${id}/`;
+export const projectUrl = (id) => `/p/${seg(id)}/`;
 
 export async function pickProject() {
   const res = await call("projects/pick", { method: "POST" });
@@ -78,10 +79,6 @@ export async function quitApp(waiting) {
   document.body.innerHTML = `<main class="stopped"><h1>Slicer optimizer has stopped</h1>
     <p class="muted">To start it again, open the Slicer Optimizer app, or run <code>slicer-opt open</code>.</p></main>`;
   document.title = "Slicer optimizer (stopped)";
-}
-
-export function escapeHtml(s) {
-  return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 }
 
 export function tildePath(p, home) {

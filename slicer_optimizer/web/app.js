@@ -1,7 +1,8 @@
 import { LayerView, parseLayer } from "./layerview.js";
 import { featureColor, RAMP_CSS } from "./colors.js";
 import { layerBars, layerLines, featureBars, fmtTime, fmtDelta } from "./charts.js";
-import { enableDrop, escapeHtml, quitApp, STALE_NOTICE } from "./opener.js";
+import { enableDrop, quitApp, STALE_NOTICE } from "./opener.js";
+import { escapeHtml, safeColor, seg } from "./shared.js";
 import { nameOf, openPicker, valueText } from "./settingpicker.js";
 
 const $ = (id) => document.getElementById(id);
@@ -45,8 +46,8 @@ function renderPlates() {
   for (const p of state.project.plates) {
     const b = document.createElement("button");
     b.setAttribute("aria-selected", String(p.index === state.plate));
-    b.innerHTML = (p.thumbnail ? `<img class="plate-thumb" alt="" src="/api/p/${PID}/thumbnail/${p.index}?size=small">` : "") +
-      `Plate ${p.index}<span>${escapeHtml(plateTitle(p))}</span>`;
+    b.innerHTML = (p.thumbnail ? `<img class="plate-thumb" alt="" src="${thumbnailUrl(p.index, true)}">` : "") +
+      `Plate ${escapeHtml(p.index)}<span>${escapeHtml(plateTitle(p))}</span>`;
     b.onclick = () => selectPlate(p.index);
     nav.appendChild(b);
   }
@@ -63,6 +64,9 @@ function selectPlate(index) {
   renderRuns();
   refreshView();
 }
+
+// The plate picture saved in the project, by plate number
+const thumbnailUrl = (index, small = false) => `/api/p/${PID}/thumbnail/${seg(index)}${small ? "?size=small" : ""}`;
 
 const plateRuns = () => state.runs.filter((r) => r.plate === state.plate);
 const baselineRun = () => plateRuns().find((r) => r.kind === "baseline");
@@ -102,7 +106,7 @@ function renderRuns(force = true) {
     }
     const status = r.status === "done" ? "" :
       r.status === "error" ? `<div class="run-status error">${escapeHtml(r.error || "failed")}</div>` :
-      `<div class="run-status">${{ queued: "Waiting to slice", slicing: "Slicing…", analysing: "Reading the G-code…" }[r.status] || r.status}</div>`;
+      `<div class="run-status">${{ queued: "Waiting to slice", slicing: "Slicing…", analysing: "Reading the G-code…" }[r.status] || escapeHtml(r.status)}</div>`;
     li.innerHTML = `
       <div class="run-label">${escapeHtml(r.label)}</div>
       <div class="run-pick">
@@ -117,13 +121,13 @@ function renderRuns(force = true) {
     const actions = li.querySelector(".run-actions");
     if (r.kind !== "baseline" && r.status === "done") actions.appendChild(actionButton("Save as .3mf", () => saveRun(r)));
     if (r.kind === "search" && r.pinned) actions.appendChild(actionButton("Unpin", async () => {
-      await api(`runs/${r.id}/pin`, { method: "POST", body: { pinned: false } });
+      await api(`runs/${seg(r.id)}/pin`, { method: "POST", body: { pinned: false } });
       if (state.B === r.id) state.B = null;
       await poll();
     }));
-    if (r.status === "error") actions.appendChild(actionButton("Try again", async () => { await api(`runs/${r.id}/retry`, { method: "POST" }); poll(); }));
+    if (r.status === "error") actions.appendChild(actionButton("Try again", async () => { await api(`runs/${seg(r.id)}/retry`, { method: "POST" }); poll(); }));
     if (r.kind === "trial") actions.appendChild(actionButton("Remove", async () => {
-      await api(`runs/${r.id}`, { method: "DELETE" });
+      await api(`runs/${seg(r.id)}`, { method: "DELETE" });
       if (state.B === r.id) state.B = null;
       if (state.A === r.id) state.A = baselineRun()?.id;
       await poll();
@@ -145,7 +149,7 @@ async function saveRun(r) {
   if (!state.project.dialogs) return savePrompt(r);
   // The macOS Save dialog asks for the name and place, and about replacing a file.
   try {
-    const res = await api(`runs/${r.id}/save`, { method: "POST", body: { dialog: true } });
+    const res = await api(`runs/${seg(r.id)}/save`, { method: "POST", body: { dialog: true } });
     if (!res.cancelled) window.alert(`Saved ${res.saved}\nIt is byte-for-byte the file that was sliced.`);
   } catch (e) {
     window.alert(e.message);
@@ -160,11 +164,11 @@ async function savePrompt(r) {
   const dest = window.prompt("Save this variant as", `${dir}${stem} - ${safe}.3mf`);
   if (!dest) return;
   try {
-    const res = await api(`runs/${r.id}/save`, { method: "POST", body: { path: dest } });
+    const res = await api(`runs/${seg(r.id)}/save`, { method: "POST", body: { path: dest } });
     window.alert(`Saved ${res.saved}\nIt is byte-for-byte the file that was sliced.`);
   } catch (e) {
     if (String(e.message).includes("already exists") && window.confirm(`${dest} already exists. Replace it?`)) {
-      const res = await api(`runs/${r.id}/save`, { method: "POST", body: { path: dest, overwrite: true } });
+      const res = await api(`runs/${seg(r.id)}/save`, { method: "POST", body: { path: dest, overwrite: true } });
       window.alert(`Saved ${res.saved}`);
     } else {
       window.alert(e.message);
@@ -214,7 +218,7 @@ function renderOtherVersion(note) {
   otherState = key;
   box.hidden = !note;
   if (!note) { box.innerHTML = ""; return; }
-  const n = note.n, s = n === 1 ? "" : "s";
+  const n = Number(note.n) || 0, s = n === 1 ? "" : "s";
   const minutes = Math.max(1, Math.round(note.estimate_s / 60));
   box.innerHTML = `${n} run${s} measured with ${escapeHtml(note.versions.join(", "))} ${n === 1 ? "is" : "are"} hidden:
     another version slices the same file to other times, so ${n === 1 ? "it isn't" : "they aren't"} compared with ${escapeHtml(note.installed)}.
@@ -249,7 +253,7 @@ async function poll() {
 
 async function analysisOf(run) {
   if (!run || run.status !== "done") return null;
-  if (!analyses.has(run.id)) analyses.set(run.id, await api(`runs/${run.id}/analysis`));
+  if (!analyses.has(run.id)) analyses.set(run.id, await api(`runs/${seg(run.id)}/analysis`));
   return analyses.get(run.id);
 }
 
@@ -258,11 +262,13 @@ async function layerOf(run, index) {
   if (!layerCache.has(key)) {
     if (layerCache.size > 40) layerCache.delete(layerCache.keys().next().value);
     const an = await analysisOf(run);
-    layerCache.set(key, parseLayer(await api(`runs/${run.id}/layer/${index}`), (an && an.ext_fields || []).length || undefined));
+    layerCache.set(key, parseLayer(await api(`runs/${seg(run.id)}/layer/${seg(index)}`), (an && an.ext_fields || []).length || undefined));
   }
   return layerCache.get(key);
 }
 
+// One figure of the summary. label, value and delta.text are markup the caller built: anything
+// from a file in them is already escaped.
 function stat(label, value, delta, key) {
   return `<div class="stat"><div class="label">${key ? `<span class="key" style="background:var(--${key})"></span>` : ""}${label}</div>
           <div class="value">${value}</div>${delta ? `<div class="delta ${delta.cls}">${delta.text}</div>` : ""}</div>`;
@@ -272,10 +278,10 @@ function renderSummary() {
   const a = runById(state.A), b = runById(state.B);
   const box = $("summary");
   const plate = state.project && state.project.plates.find((p) => p.index === state.plate);
-  if (plate && !plate.objects.length) { box.innerHTML = `<p class="muted">Plate ${plate.index} is empty in this project: nothing to slice.</p>`; return; }
+  if (plate && !plate.objects.length) { box.innerHTML = `<p class="muted">Plate ${escapeHtml(plate.index)} is empty in this project: nothing to slice.</p>`; return; }
   if (!a) { box.innerHTML = ""; return; }
-  if (a.status === "error") { box.innerHTML = `<p class="error">Plate ${a.plate} couldn't be sliced: ${a.error}</p>`; return; }
-  if (a.status !== "done") { box.innerHTML = `<p class="muted">Slicing plate ${a.plate}. Times and previews appear when it's done.</p>`; return; }
+  if (a.status === "error") { box.innerHTML = `<p class="error">Plate ${escapeHtml(a.plate)} couldn't be sliced: ${escapeHtml(a.error || "the slicer gave no reason")}</p>`; return; }
+  if (a.status !== "done") { box.innerHTML = `<p class="muted">Slicing plate ${escapeHtml(a.plate)}. Times and previews appear when it's done.</p>`; return; }
   const ma = a.metrics, mb = b && b.status === "done" ? b.metrics : null;
   const d = (x, y, fmt, lowerIsBetter = true) => {
     if (y == null) return null;
@@ -289,7 +295,7 @@ function renderSummary() {
   html += stat("Weight", `${ma.grams.toFixed(2)} g`, mb && d(ma.grams, mb.grams, gfmt));
   if (ma.cost != null) html += stat("Filament cost", ma.cost.toFixed(2), mb && mb.cost != null && d(ma.cost, mb.cost, cfmt));
   html += stat("Supports", ma.support_s ? fmtTime(ma.support_s) : "none", mb && d(ma.support_s, mb.support_s, fmtDelta));
-  if (ma.flow_cap) html += stat(`Time near the ${ma.flow_cap} mm³/s cap`, fmtTime(ma.near_cap_s), mb && d(ma.near_cap_s, mb.near_cap_s, fmtDelta));
+  if (ma.flow_cap) html += stat(`Time near the ${escapeHtml(ma.flow_cap)} mm³/s cap`, fmtTime(ma.near_cap_s), mb && d(ma.near_cap_s, mb.near_cap_s, fmtDelta));
   if (mb) html += stat("B", fmtTime(mb.total_s), null, "b");
   for (const hook of summaryHooks) html += hook(state, a, b) || "";
   box.innerHTML = html;
@@ -342,10 +348,10 @@ async function renderLayers(a, b, aa, ab) {
   renderLegend(aa, la, ab && lb);
 }
 
-// slot (1-based) -> the filament's color, from the slicer's settings
+// slot (1-based) -> the filament's color, from the slicer's settings (checked: a color or a neutral gray)
 export function filamentColors(an) {
   const out = {};
-  for (const f of (an && an.filament && an.filament.filaments) || []) if (f.colour) out[f.slot] = f.colour;
+  for (const f of (an && an.filament && an.filament.filaments) || []) if (f.colour) out[f.slot] = safeColor(f.colour);
   return out;
 }
 
@@ -358,7 +364,7 @@ function renderLegend(aa, la, lb) {
     const on = la.visits || [];
     box.innerHTML = on.length ? on.map((v) => {
       const slot = v.tool + 1, mm3 = v.part + v.tower + v.support + (v.other || 0);
-      return `<span title="${escapeHtml(names[slot] || "")}"><span class="sw" style="background:${colors[slot] || "#ccc"}"></span>Filament ${slot}: ` +
+      return `<span title="${escapeHtml(names[slot] || "")}"><span class="sw" style="background:${safeColor(colors[slot])}"></span>Filament ${escapeHtml(slot)}: ` +
         `${mm3.toFixed(0)} mm³${v.tower ? `, ${Math.round(100 * v.tower / mm3)}% on the prime tower` : ""}</span>`;
     }).join("") + `<span class="muted">in the order they print on this layer</span>`
       : `<span class="muted">Nothing printed on this layer</span>`;
@@ -367,7 +373,7 @@ function renderLegend(aa, la, lb) {
   if (state.colorBy === "feature") {
     const roles = Object.entries(la.time_by_role).filter(([k]) => k !== "Undefined").sort((x, y) => y[1] - x[1]);
     const travel = la.time_by_role["Undefined"];
-    box.innerHTML = roles.map(([k, t]) => `<span><span class="sw" style="background:${featureColor(k)}"></span>${k} ${fmtTime(t)}</span>`).join("") +
+    box.innerHTML = roles.map(([k, t]) => `<span><span class="sw" style="background:${featureColor(k)}"></span>${escapeHtml(k)} ${fmtTime(t)}</span>`).join("") +
       (travel ? `<span class="muted">Travel ${fmtTime(travel)}</span>` : "");
     return;
   }
@@ -375,13 +381,13 @@ function renderLegend(aa, la, lb) {
   const unit = { speed: "mm/s", flow: "mm³/s", width: "mm" }[state.colorBy];
   const fmt = (v) => (state.colorBy === "width" ? v.toFixed(2) : v.toFixed(state.colorBy === "flow" ? 1 : 0));
   box.innerHTML = `<span>${fmt(r.min)} ${unit}<span class="ramp" style="background:${RAMP_CSS}"></span>${fmt(r.max)} ${unit}</span>` +
-    (state.colorBy === "flow" && aa.flow.cap ? `<span class="muted">The filament's cap is ${aa.flow.cap} mm³/s</span>` : "");
+    (state.colorBy === "flow" && aa.flow.cap ? `<span class="muted">The filament's cap is ${escapeHtml(aa.flow.cap)} mm³/s</span>` : "");
 }
 
 function layerTip(aa, ab, i) {
   const l = aa.layers[i];
   const top = Object.entries(l.time_by_role).sort((x, y) => y[1] - x[1]).slice(0, 3)
-    .map(([k, t]) => `${k === "Undefined" ? "Travel" : k} ${fmtTime(t)}`).join("<br>");
+    .map(([k, t]) => `${k === "Undefined" ? "Travel" : escapeHtml(k)} ${fmtTime(t)}`).join("<br>");
   const lb = ab && ab.layers[i];
   return `<strong>${i === 0 ? "Start G-code" : `Layer ${i}, z ${l.z.toFixed(2)}`}</strong><br>A ${fmtTime(l.time_s)}` +
     (lb ? `, B ${fmtTime(lb.time_s)} (${fmtDelta(lb.time_s - l.time_s)})` : "") + `<br><span class="muted">${top}</span>`;
@@ -400,7 +406,7 @@ function renderTime(aa, ab) {
   $("time-slowest").innerHTML = `<h3>Slowest layers in A</h3><table class="table"><tr><th>Layer</th><th>Time</th><th>Share</th><th>Mostly</th></tr>` +
     slow.map((l) => {
       const [k] = Object.entries(l.time_by_role).sort((x, y) => y[1] - x[1])[0] || ["–"];
-      return `<tr><td><button class="link" data-layer="${l.i}">Layer ${l.i}, z ${l.z.toFixed(2)}</button></td><td>${fmtTime(l.time_s)}</td><td>${(100 * l.time_s / total).toFixed(1)}%</td><td>${k === "Undefined" ? "Travel" : k}</td></tr>`;
+      return `<tr><td><button class="link" data-layer="${l.i}">Layer ${l.i}, z ${l.z.toFixed(2)}</button></td><td>${fmtTime(l.time_s)}</td><td>${(100 * l.time_s / total).toFixed(1)}%</td><td>${k === "Undefined" ? "Travel" : escapeHtml(k)}</td></tr>`;
     }).join("") + `</table><p class="muted small">Start G-code (heating, leveling, purge) takes ${fmtTime(aa.layers[0]?.time_s || 0)} before layer 1.</p>`;
   for (const btn of $("time-slowest").querySelectorAll("[data-layer]")) btn.onclick = () => { state.layer = +btn.dataset.layer; switchTab("layers"); };
 }
@@ -430,7 +436,7 @@ function renderFlow(aa, ab) {
       : `<p>The filament profile sets no max volumetric speed, so there is no cap to compare against.</p>`;
     return;
   }
-  $("flow-notes").innerHTML = `<p>A spends <strong>${fmtTime(aa.flow.near_cap_s)}</strong> (${share(aa)}% of the model time) printing at 95% or more of the ${aa.flow.cap} mm³/s cap` +
+  $("flow-notes").innerHTML = `<p>A spends <strong>${fmtTime(aa.flow.near_cap_s)}</strong> (${share(aa)}% of the model time) printing at 95% or more of the ${escapeHtml(aa.flow.cap)} mm³/s cap` +
     (ab ? `; B spends ${fmtTime(ab.flow.near_cap_s)} (${share(ab)}%)` : "") + `. In those stretches only a higher cap (a faster filament profile, or a flow calibration) shortens the print.</p>` +
     `<p class="muted small">Solid line: 95% of the extrusion length is at or below this flow. Dashed: the layer's peak.</p>`;
 }
@@ -453,7 +459,7 @@ function renderFeatures(a, aa, ab) {
     keys.map((k) => {
       const ours = fs[k] ?? 0;
       const pct = slicer[k] ? (100 * (ours - slicer[k]) / slicer[k]) : 0;
-      return `<tr><td>${k}</td><td>${slicer[k].toFixed(1)} s</td><td>${ours.toFixed(1)} s</td><td>${pct >= 0 ? "+" : "−"}${Math.abs(pct).toFixed(2)}%</td></tr>`;
+      return `<tr><td>${escapeHtml(k)}</td><td>${slicer[k].toFixed(1)} s</td><td>${ours.toFixed(1)} s</td><td>${pct >= 0 ? "+" : "−"}${Math.abs(pct).toFixed(2)}%</td></tr>`;
     }).join("") +
     `<tr><td>Total</td><td>${a.metrics.total_s.toFixed(1)} s</td><td>${tot.toFixed(1)} s</td><td>${((d) => `${d >= 0 ? "+" : "−"}${Math.abs(d).toFixed(2)}%`)((100 * (tot - a.metrics.total_s)) / a.metrics.total_s)}</td></tr></table>` +
     (a.metrics.feature_s_from === "model" ? `<p class="muted small">${escapeHtml(name)} reports only its total; the split by feature in these views is this tool's time model, which gives the total above.</p>` : "") +
@@ -612,7 +618,7 @@ async function start() {
   await poll();
   selectPlate(state.project.plates[0].index);
   setInterval(poll, 2000);
-  window.slicerApp = { state, api, registerTab, refreshView, runById, analysisOf, layerOf, switchTab, poll, saveRun, renderRuns, summaryHooks };
+  window.slicerApp = { state, api, registerTab, refreshView, runById, analysisOf, layerOf, switchTab, poll, saveRun, renderRuns, summaryHooks, thumbnailUrl };
   window.dispatchEvent(new CustomEvent("slicer:ready", { detail: window.slicerApp }));
 }
 

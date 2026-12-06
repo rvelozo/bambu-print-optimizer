@@ -1,7 +1,7 @@
 // The Optimize tab: say what should improve, the tool picks the settings, slices
 // them for real (each alone, then combinations of what helped) and recommends one.
 import { fmtTime, fmtDelta } from "./charts.js";
-import { escapeHtml as esc } from "./opener.js";
+import { escapeHtml as esc, seg } from "./shared.js";
 
 const LEVELS = [["Off", 0], ["A little", 1], ["Some", 3], ["A lot", 6]];
 const BUDGETS = [["About 10 minutes", 600], ["About 30 minutes", 1800], ["About an hour", 3600], ["About 3 hours", 10800]];
@@ -30,7 +30,7 @@ function value(goal, v) {
   if (goal === "grams") return `${v.toFixed(2)} g`;
   if (goal === "stiffness" || goal === "quality") return `${v.toFixed(1)}%`;
   if (goal === "cost") return v.toFixed(2);
-  return String(v);
+  return esc(v);
 }
 
 function delta(goal, d) {
@@ -148,10 +148,10 @@ function renderGoals(app) {
     const unavailable = bg && bg[g] == null;
     const proxy = meta.source === "proxy" ? `<span class="tag" title="${esc(meta.explain || "")}">proxy</span>` : "";
     const now = !bg ? "" : g === "quality" ? "100% is as good as now" : `now ${value(g, bg[g])}`;
-    const seg = LEVELS.map(([l, w]) => `<button type="button" role="radio" aria-checked="${ui.weights[g] === w}" data-goal="${g}" data-w="${w}" ${unavailable ? "disabled" : ""}>${l}</button>`).join("");
+    const levels = LEVELS.map(([l, w]) => `<button type="button" role="radio" aria-checked="${ui.weights[g] === w}" data-goal="${esc(g)}" data-w="${w}" ${unavailable ? "disabled" : ""}>${l}</button>`).join("");
     return `<div class="opt-goal" title="${esc(meta.explain || "")}">
       <div class="opt-goal-name"><strong>${esc(meta.want)}</strong> ${proxy}<span class="muted small">${unavailable ? "can't be measured on this part" : esc(now)}</span></div>
-      <div class="seg" role="radiogroup" aria-label="${esc(meta.want)}">${seg}</div></div>`;
+      <div class="seg" role="radiogroup" aria-label="${esc(meta.want)}">${levels}</div></div>`;
   }).join("");
   for (const b of $("opt-goals").querySelectorAll("button[data-goal]")) b.onclick = () => {
     ui.weights[b.dataset.goal] = +b.dataset.w;
@@ -214,7 +214,7 @@ function renderAllowed(app) {
     const why = skipped[k.key];
     const inapplicable = why && ui.allowed.has(k.key) && !tried.has(k.key);
     return `<label class="check opt-knob ${inapplicable ? "muted" : ""}" title="${esc(k.explain || "")}">
-      <input type="checkbox" data-key="${k.key}" ${ui.allowed.has(k.key) ? "checked" : ""}>
+      <input type="checkbox" data-key="${esc(k.key)}" ${ui.allowed.has(k.key) ? "checked" : ""}>
       <span>${esc(k.label)}${k.scope === "print-wide" ? " (print-wide)" : ""}
       <span class="muted small">now ${esc(k.current ?? "varies")}${inapplicable ? `; ${esc(why)}` : ""}${!ui.allowed.has(k.key) && k.off_by_default ? `; ${esc(k.off_by_default)}` : ""}</span></span></label>`;
   }).join("");
@@ -265,7 +265,7 @@ const normWeights = () => Object.fromEntries(Object.keys(ui.goals).map((g) => [g
 async function rerank(app) {
   if (!ui.shown) return;
   const before = ui.shown.pick && ui.shown.pick.run_id;
-  ui.shown = await app.api(`optimize/${ui.shown.id}/priorities`, { method: "POST", body: { weights: ui.weights, limits: limitsBody() } });
+  ui.shown = await app.api(`optimize/${seg(ui.shown.id)}/priorities`, { method: "POST", body: { weights: ui.weights, limits: limitsBody() } });
   ui.altPick = null;
   const after = ui.shown.pick && ui.shown.pick.run_id;
   const n = ui.shown.points.length;
@@ -298,7 +298,7 @@ function loadForm(app, o) {
 async function refresh(app) {
   let data;
   try {
-    data = await app.api(`optimize?plate=${app.state.plate}`);
+    data = await app.api(`optimize?plate=${seg(app.state.plate)}`);
   } catch (e) {
     return;
   }
@@ -320,8 +320,8 @@ function renderHistory(app) {
   box.innerHTML = `<h3>Earlier on this plate</h3><ol class="d-searches">` + ui.list.map((o) => {
     const goals = ORDER.filter((g) => o.weights[g] > 0).map((g) => ui.goals[g].want.toLowerCase()).join(", ");
     const when = new Date(o.created * 1000).toLocaleString(undefined, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
-    return `<li class="d-search ${o.id === ui.selected ? "on" : ""}"><button type="button" class="link" data-id="${o.id}">${esc(goals || "no goals")}</button>
-      <div class="muted small">${when}, ${o.status === "done" ? `${o.counts.done} slices` : esc(o.status)}</div></li>`;
+    return `<li class="d-search ${o.id === ui.selected ? "on" : ""}"><button type="button" class="link" data-id="${esc(o.id)}">${esc(goals || "no goals")}</button>
+      <div class="muted small">${esc(when)}, ${o.status === "done" ? `${Number(o.counts.done) || 0} slices` : esc(o.status)}</div></li>`;
   }).join("") + `</ol>`;
   for (const b of box.querySelectorAll("button[data-id]")) b.onclick = () => { ui.selected = b.dataset.id; refresh(app); };
 }
@@ -359,7 +359,7 @@ function renderResult(app) {
     await app.saveRun(run);
   };
   for (const b of box.querySelectorAll("[data-act]")) b.onclick = async () => {
-    await app.api(`optimize/${o.id}/${b.dataset.act}`, { method: b.dataset.act === "delete" ? "DELETE" : "POST" });
+    await app.api(`optimize/${seg(o.id)}/${seg(b.dataset.act)}`, { method: b.dataset.act === "delete" ? "DELETE" : "POST" });
     if (b.dataset.act === "delete") ui.selected = null;
     refresh(app);
   };
@@ -369,7 +369,7 @@ function renderResult(app) {
 function emptyState(app) {
   const base = baseline(app);
   const plate = app.state.project.plates.find((p) => p.index === app.state.plate);
-  const pic = plate && plate.thumbnail ? `<img alt="" src="/api/p/${location.pathname.split("/")[2]}/thumbnail/${plate.index}">` : "";
+  const pic = plate && plate.thumbnail ? `<img alt="" src="${esc(app.thumbnailUrl(plate.index))}">` : "";
   return `<div class="opt-empty">
     <div class="proj-plate opt-plate">${pic}</div>
     <div>
@@ -396,9 +396,9 @@ function progress(o) {
     let detail = "";
     if (st) {
       const left = st.counts.queued + st.counts.active;
-      detail = `${st.counts.done} of ${st.total} sliced` + (left && o.status !== "stopped" ? `, about ${st.eta_s ? fmtTime(st.eta_s) : "a moment"} to go` : "") +
-        (st.counts.error ? `, ${st.counts.error} failed` : "") +
-        (st.counts.other_version ? `, ${st.counts.other_version} measured with another Bambu Studio version (left out)` : "");
+      detail = `${Number(st.counts.done) || 0} of ${Number(st.total) || 0} sliced` + (left && o.status !== "stopped" ? `, about ${st.eta_s ? fmtTime(st.eta_s) : "a moment"} to go` : "") +
+        (st.counts.error ? `, ${Number(st.counts.error)} failed` : "") +
+        (st.counts.other_version ? `, ${Number(st.counts.other_version)} measured with another Bambu Studio version (left out)` : "");
     } else if (name === "combine" && o.stage === "done") detail = o.combine_knobs && o.combine_knobs.length ? "" : "not needed: fewer than two settings helped, or no budget left";
     else if (o.stage === "baseline" && i === 0) detail = "waiting for the current settings to be sliced";
     const w = st ? Math.round((100 * st.counts.done) / Math.max(1, st.total)) : state === "done" ? 100 : 0;
@@ -439,7 +439,7 @@ function recommendation(o, _pick, chosen) {
   }).join("") + `</ul>` : `<p>Your current settings are already the best match among what was sliced.</p>`;
   const altGoal = isPick ? null : Object.keys(o.best_for).find((g) => o.best_for[g] && o.best_for[g].run_id === p.run_id);
   return `<section class="opt-card">
-    <h2>${isPick ? (o.status === "done" ? "Recommended" : "Best so far") : esc(BEST[altGoal] || "Alternative")} for plate ${o.plate}</h2>
+    <h2>${isPick ? (o.status === "done" ? "Recommended" : "Best so far") : esc(BEST[altGoal] || "Alternative")} for plate ${esc(o.plate)}</h2>
     <div class="opt-stats">${rows}</div>
     ${qualityTable(p.quality)}
     ${changes}
@@ -483,10 +483,10 @@ function alternatives(o, chosen) {
   const chip = (label, b, id) => {
     const on = ui.altPick === id;
     const stats = shown.filter((g) => b.goals[g] != null).map((g) => value(g, b.goals[g])).join(", ");
-    return `<button type="button" class="opt-alt ${on ? "on" : ""}" data-alt="${id}"><strong>${label}</strong><span class="small">${stats}</span></button>`;
+    return `<button type="button" class="opt-alt ${on ? "on" : ""}" data-alt="${esc(id)}"><strong>${esc(label)}</strong><span class="small">${stats}</span></button>`;
   };
   return `<div class="opt-alts"><span class="muted small">Other good points</span>` +
-    `<button type="button" class="opt-alt ${!ui.altPick ? "on" : ""}" data-alt=""><strong>${["Recommended", ...pickLabels].join(" · ")}</strong><span class="small">${shown.filter((g) => o.pick.goals[g] != null).map((g) => value(g, o.pick.goals[g])).join(", ")}</span></button>` +
+    `<button type="button" class="opt-alt ${!ui.altPick ? "on" : ""}" data-alt=""><strong>${esc(["Recommended", ...pickLabels].join(" · "))}</strong><span class="small">${shown.filter((g) => o.pick.goals[g] != null).map((g) => value(g, o.pick.goals[g])).join(", ")}</span></button>` +
     [...chips.values()].map(({ b, labels }) => chip(labels.join(" · "), b, b.run_id)).join("") + `</div>`;
 }
 
@@ -516,7 +516,7 @@ function notTried(o) {
 }
 
 async function compare(app, runId) {
-  await app.api(`runs/${runId}/pin`, { method: "POST", body: { pinned: true } });
+  await app.api(`runs/${seg(runId)}/pin`, { method: "POST", body: { pinned: true } });
   await app.poll();
   const base = baseline(app);
   app.state.A = base ? base.id : app.state.A;

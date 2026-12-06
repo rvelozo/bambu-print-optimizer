@@ -1,8 +1,8 @@
 // The prints tab: log what really happened (time from the printer, weight from a
 // scale, outcome, issues, test pieces) and see how the slicer's estimates compare.
 import { fmtTime } from "./charts.js";
+import { escapeHtml as esc, seg } from "./shared.js";
 
-const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 const ui = { data: null };
 
 function parseDuration(text) {
@@ -59,7 +59,7 @@ function calibratedStat(app, run) {
   if (!cal) return "";
   const t = cal.time;
   return `<div class="stat"><div class="label">On your printer</div><div class="value">about ${fmtTime(run.metrics.total_s * t.ratio)}</div>
-          <div class="delta">${pct(t.ratio)} from ${t.n} logged print${t.n === 1 ? "" : "s"}</div></div>`;
+          <div class="delta">${pct(t.ratio)} from ${Number(t.n)} logged print${t.n === 1 ? "" : "s"}</div></div>`;
 }
 
 async function load(app) {
@@ -72,7 +72,7 @@ async function render(app) {
   const runs = app.state.runs.filter((r) => r.status === "done" && (r.kind !== "search" || r.pinned || r.saved_as?.length))
     .sort((a, b) => a.plate - b.plate || (a.kind === "baseline" ? -1 : 1));
   const keep = sel.value;
-  sel.innerHTML = runs.map((r) => `<option value="${r.id}">Plate ${r.plate}: ${esc(r.label)} (slicer says ${fmtTime(r.metrics.total_s)})</option>`).join("");
+  sel.innerHTML = runs.map((r) => `<option value="${esc(r.id)}">Plate ${esc(r.plate)}: ${esc(r.label)} (slicer says ${fmtTime(r.metrics.total_s)})</option>`).join("");
   sel.value = keep && runs.find((r) => r.id === keep) ? keep : (runs.find((r) => r.id === app.state.A)?.id || runs[0]?.id || "");
   const issues = document.getElementById("p-issues");
   if (!issues.children.length) {
@@ -92,8 +92,8 @@ function renderCalibration() {
   box.innerHTML = rows.map((c) => {
     const t = c.time, w = c.weight;
     return `<p><strong>${esc(c.filament || "Unknown filament")}</strong> on ${esc(c.printer || "your printer")}: ` +
-      (t ? `prints take <strong>${pct(t.ratio)}</strong> against the slicer's estimate (${t.n} print${t.n === 1 ? "" : "s"}, ${pct(t.lo)} to ${pct(t.hi)})` : "no times logged") +
-      (w ? `; parts weigh ${pct(w.ratio)} against the slicer (${w.n})` : "") + `.</p>`;
+      (t ? `prints take <strong>${pct(t.ratio)}</strong> against the slicer's estimate (${Number(t.n)} print${t.n === 1 ? "" : "s"}, ${pct(t.lo)} to ${pct(t.hi)})` : "no times logged") +
+      (w ? `; parts weigh ${pct(w.ratio)} against the slicer (${Number(w.n)})` : "") + `.</p>`;
   }).join("") + `<p class="muted small">Failed prints are left out. One print is a hint, several are a measurement.</p>`;
 }
 
@@ -104,15 +104,15 @@ function renderList(app) {
   box.innerHTML = `<table class="table"><tr><th>Date</th><th>What</th><th>Slicer</th><th>Actual</th><th>Diff</th><th>Outcome</th><th>Notes</th><th></th></tr>` +
     items.map((p) => {
       const diff = p.actual_s && p.predicted_s ? pct(p.actual_s / p.predicted_s) : "";
-      const notes = [p.issues.join(", "), p.note].filter(Boolean).join(". ");
-      return `<tr><td>${esc(p.date)}</td><td>${p.kind === "test" ? "Test: " : ""}Plate ${p.plate}, ${esc(p.label)}</td>
+      const notes = [(p.issues || []).join(", "), p.note].filter(Boolean).join(". ");
+      return `<tr><td>${esc(p.date)}</td><td>${p.kind === "test" ? "Test: " : ""}Plate ${esc(p.plate)}, ${esc(p.label)}</td>
         <td>${p.predicted_s ? fmtTime(p.predicted_s) : ""}</td><td>${p.actual_s ? fmtTime(p.actual_s) : ""}</td><td>${diff}</td>
-        <td class="${p.outcome === "failed" ? "bad" : p.outcome === "ok" ? "good" : ""}">${{ ok: "Worked", partial: "Partly", failed: "Failed" }[p.outcome]}</td>
-        <td>${esc(notes)}</td><td><button type="button" class="link" data-del="${p.id}">Remove</button></td></tr>`;
+        <td class="${p.outcome === "failed" ? "bad" : p.outcome === "ok" ? "good" : ""}">${{ ok: "Worked", partial: "Partly", failed: "Failed" }[p.outcome] || esc(p.outcome)}</td>
+        <td>${esc(notes)}</td><td><button type="button" class="link" data-del="${esc(p.id)}">Remove</button></td></tr>`;
     }).join("") + `</table>`;
   for (const b of box.querySelectorAll("[data-del]")) b.onclick = async () => {
     if (!window.confirm("Remove this print from the log?")) return;
-    ui.data = await app.api(`prints/${b.dataset.del}`, { method: "DELETE" });
+    ui.data = await app.api(`prints/${seg(b.dataset.del)}`, { method: "DELETE" });
     renderCalibration(); renderList(app);
   };
 }

@@ -1,7 +1,7 @@
 // A dropdown of Bambu Studio's Process settings, arranged like the app's Process tab
 // (Quality, Strength, Speed, Support, Others, with their sections), so a setting is
 // picked by the name the slicer shows, not by its key.
-import { escapeHtml as esc } from "./opener.js";
+import { escapeHtml as esc } from "./shared.js";
 
 let panel = null;
 let current = null;  // { data, onPick, anchor }
@@ -61,7 +61,7 @@ function place() {
 }
 
 function row(s, path) {
-  return `<button type="button" class="sp-row" data-key="${s.key}" title="${esc(s.tooltip || "")}">
+  return `<button type="button" class="sp-row" data-key="${esc(s.key)}" title="${esc(s.tooltip || "")}">
     <span>${esc(nameOf(s))}${path ? `<span class="sp-path">${esc(path)}</span>` : ""}</span>
     <span class="sp-now">${esc(valueText(s))}</span></button>`;
 }

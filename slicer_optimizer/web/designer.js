@@ -1,6 +1,7 @@
 // The designer tab: pick settings to search, run them through the real slicer,
 // and choose a point on the Pareto front with importance sliders and limits.
 import { fmtTime, fmtDelta } from "./charts.js";
+import { escapeHtml as esc, seg } from "./shared.js";
 
 const NS = "http://www.w3.org/2000/svg";
 const svgEl = (tag, attrs = {}, parent) => {
@@ -9,7 +10,6 @@ const svgEl = (tag, attrs = {}, parent) => {
   if (parent) parent.appendChild(e);
   return e;
 };
-const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 
 const ui = {
   catalog: null, catalogPlate: null, searches: [], selected: null, picked: null, manual: false,
@@ -24,7 +24,7 @@ function goalValue(goal, v) {
   if (goal === "grams") return `${v.toFixed(2)} g`;
   if (goal === "stiffness" || goal === "quality") return `${v.toFixed(1)}%`;
   if (goal === "cost") return v.toFixed(2);
-  return String(v);
+  return esc(v);
 }
 
 function goalDelta(goal, d, better) {
@@ -72,7 +72,7 @@ function start(app) {
 
 async function loadCatalog(app) {
   if (ui.catalogPlate === app.state.plate && ui.catalog) return;
-  ui.catalog = await app.api(`catalog?plate=${app.state.plate}`);
+  ui.catalog = await app.api(`catalog?plate=${seg(app.state.plate)}`);
   ui.catalogPlate = app.state.plate;
   for (const k of ui.catalog.knobs) if (!(k.key in ui.values)) ui.values[k.key] = k.values.join(", ");
 }
@@ -86,10 +86,10 @@ function knobList() {
 function renderKnobs(app) {
   const box = document.getElementById("d-knobs");
   box.innerHTML = ui.catalog.knobs.map((k) => `
-    <div class="d-knob" title="${esc(k.explain + (k.note ? " " + k.note : ""))}">
-      <label class="check"><input type="checkbox" data-key="${k.key}" ${ui.checked.has(k.key) ? "checked" : ""}>
+    <div class="d-knob" title="${esc((k.explain || "") + (k.note ? " " + k.note : ""))}">
+      <label class="check"><input type="checkbox" data-key="${esc(k.key)}" ${ui.checked.has(k.key) ? "checked" : ""}>
         ${esc(k.label)}${k.scope === "print-wide" ? ' <span class="muted small">(print-wide)</span>' : ""}</label>
-      <input type="text" data-values="${k.key}" value="${esc(ui.values[k.key])}" aria-label="Values for ${esc(k.label)}">
+      <input type="text" data-values="${esc(k.key)}" value="${esc(ui.values[k.key])}" aria-label="Values for ${esc(k.label)}">
       <span class="muted small">now ${esc(k.current ?? "varies")}</span>
     </div>`).join("");
   for (const cb of box.querySelectorAll("input[type=checkbox]")) cb.onchange = () => {
@@ -129,7 +129,7 @@ async function create(app, kind) {
 }
 
 async function refreshSearches(app) {
-  const data = await app.api(`searches?plate=${app.state.plate}`);
+  const data = await app.api(`searches?plate=${seg(app.state.plate)}`);
   ui.searches = data.searches;
   if (!ui.selected || !ui.searches.find((s) => s.id === ui.selected)) ui.selected = ui.searches[0]?.id || null;
   renderSearchList(app);
@@ -143,18 +143,19 @@ function renderSearchList(app) {
   for (const s of ui.searches) {
     const li = document.createElement("li");
     li.className = "d-search" + (s.id === ui.selected ? " on" : "");
-    const done = s.counts.done, total = s.total;
-    const left = s.counts.queued + s.counts.active;
+    const done = Number(s.counts.done) || 0, total = Number(s.total) || 0;
+    const left = (Number(s.counts.queued) || 0) + (Number(s.counts.active) || 0);
+    const failed = Number(s.counts.error) || 0, stopped = Number(s.counts.cancelled) || 0;
     const what = s.knobs.map((k) => k.key).join(", ");
     li.innerHTML = `<button type="button" class="link d-open">${s.kind === "grid" ? "All combinations" : "Each alone"} of ${esc(what)}${s.by ? " (from Optimize)" : ""}</button>
-      <div class="muted small">${done} of ${total} sliced${left ? `, ${left} to go${s.eta_s ? `, about ${fmtTime(s.eta_s)}` : ""}` : ""}${s.counts.error ? `, ${s.counts.error} failed` : ""}${s.counts.cancelled ? `, ${s.counts.cancelled} stopped` : ""}</div>
+      <div class="muted small">${done} of ${total} sliced${left ? `, ${left} to go${s.eta_s ? `, about ${fmtTime(s.eta_s)}` : ""}` : ""}${failed ? `, ${failed} failed` : ""}${stopped ? `, ${stopped} stopped` : ""}</div>
       <div class="run-actions"></div>`;
     li.querySelector(".d-open").onclick = () => { ui.selected = s.id; ui.manual = false; renderSearchList(app); renderResults(app); };
     const act = li.querySelector(".run-actions");
     const btn = (text, fn) => { const b = document.createElement("button"); b.type = "button"; b.className = "link"; b.textContent = text; b.onclick = fn; act.appendChild(b); };
-    if (left) btn("Stop", async () => { await app.api(`searches/${s.id}/cancel`, { method: "POST" }); refreshSearches(app); });
-    if (s.counts.cancelled || s.counts.error) btn("Continue", async () => { await app.api(`searches/${s.id}/resume`, { method: "POST" }); refreshSearches(app); });
-    btn("Delete", async () => { await app.api(`searches/${s.id}`, { method: "DELETE" }); if (ui.selected === s.id) ui.selected = null; refreshSearches(app); });
+    if (left) btn("Stop", async () => { await app.api(`searches/${seg(s.id)}/cancel`, { method: "POST" }); refreshSearches(app); });
+    if (s.counts.cancelled || s.counts.error) btn("Continue", async () => { await app.api(`searches/${seg(s.id)}/resume`, { method: "POST" }); refreshSearches(app); });
+    btn("Delete", async () => { await app.api(`searches/${seg(s.id)}`, { method: "DELETE" }); if (ui.selected === s.id) ui.selected = null; refreshSearches(app); });
     list.appendChild(li);
   }
 }
@@ -238,12 +239,12 @@ function renderResults(app) {
   box.querySelector(".d-progress .bar span").style.width = `${pct}%`;
   box.querySelector("#d-prog").textContent = `${s.counts.done} of ${s.total} sliced` +
     (s.counts.queued + s.counts.active ? `, about ${s.eta_s ? fmtTime(s.eta_s) : "a moment"} to go` : "") +
-    (s.counts.error ? `. ${s.counts.error} failed: ${esc(s.candidates.find((c) => c.status === "error")?.error || "")}` : "") +
+    (s.counts.error ? `. ${s.counts.error} failed: ${s.candidates.find((c) => c.status === "error")?.error || ""}` : "") +
     (s.counts.other_version ? `. ${s.counts.other_version} measured with another Bambu Studio version, left out (re-measure them under Runs)` : "");
   const ysel = box.querySelector("#d-y");
   const yOpts = goalsAvail.filter((g) => g !== "time_s");
   if (ysel.options.length !== yOpts.length) {
-    ysel.innerHTML = yOpts.map((g) => `<option value="${g}">${esc(ui.catalog.goals[g].label)}</option>`).join("");
+    ysel.innerHTML = yOpts.map((g) => `<option value="${esc(g)}">${esc(ui.catalog.goals[g].label)}</option>`).join("");
   }
   if (!yOpts.includes(ui.yGoal)) ui.yGoal = yOpts[0];
   ysel.value = ui.yGoal;
@@ -266,7 +267,7 @@ function renderWeights(app, goalsAvail) {
     const meta = ui.catalog.goals[g];
     const tag = meta.source === "proxy" && !/proxy/i.test(meta.label) ? " (proxy)" : "";
     return `<label class="field d-weight" title="${esc(meta.explain || "")}">${esc(meta.label)}${tag}: matters
-      <input type="range" min="0" max="10" step="1" value="${ui.weights[g] ?? 0}" data-goal="${g}"><output>${ui.weights[g] ?? 0}</output></label>`;
+      <input type="range" min="0" max="10" step="1" value="${Number(ui.weights[g]) || 0}" data-goal="${esc(g)}"><output>${Number(ui.weights[g]) || 0}</output></label>`;
   }).join("");
   for (const r of box.querySelectorAll("input[type=range]")) r.oninput = () => {
     ui.weights[r.dataset.goal] = +r.value;
@@ -351,7 +352,7 @@ function renderPicked(app, pts, baseGoals) {
     </div>
     <p class="muted small">Stiffness is a proxy and surface quality isn't measured: print a test piece before a batch.</p>`;
   box.querySelector("#d-compare").onclick = async () => {
-    await app.api(`runs/${p.c.run_id}/pin`, { method: "POST", body: { pinned: true } });
+    await app.api(`runs/${seg(p.c.run_id)}/pin`, { method: "POST", body: { pinned: true } });
     await app.poll();
     const base = app.state.runs.find((r) => r.plate === app.state.plate && r.kind === "baseline");
     app.state.A = base ? base.id : app.state.A;

@@ -82,6 +82,8 @@ def value_text(key: str, value: str | None) -> str:
     """A value as the app shows it: the choice's name, On/Off, or the number with its unit."""
     if value is None:
         return "removed"
+    if key == "@base_filament":
+        return f"filament {value}"
     d = definition(key) or {}
     v = str(value)
     if d.get("choices"):
@@ -141,7 +143,7 @@ def picker(project: Project, plate: int) -> dict:
                     "now": search.current_value(project, plate, key, "object") if objs else
                     search.current_value(project, plate, key, "print-wide"),
                     "source": sources.pop() if len(sources) == 1 else "varies",
-                    "default": search._norm(project.active(project.presets.process_default(key))),
+                    "default": search._norm(project.active(project.presets.process_default(key), key)),
                 })
             if rows:
                 groups.append({"title": group["title"], "settings": rows})

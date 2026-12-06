@@ -22,7 +22,7 @@
    "want": "Cheaper"
   },
   "stiffness": {
-   "label": "Stiffness (flat-part proxy)",
+   "label": "Strength (flat-part proxy)",
    "unit": "%",
    "better": "higher",
    "source": "proxy",
@@ -380,6 +380,104 @@
     "time_s": "higher",
     "near_cap_s": "higher"
    }
+  }
+ ],
+ "color_knobs": [
+  {
+   "key": "mmu_segmented_region_max_width",
+   "label": "Color depth",
+   "scope": "print-wide",
+   "values": [
+    "1",
+    "2",
+    "3"
+   ],
+   "unit": "mm",
+   "none": "0",
+   "none_label": "no limit",
+   "limit": "color_depth",
+   "needs": "@painted",
+   "slicer_label": "Maximum width of a segmented region",
+   "where": "Process › Multimaterial › Advanced",
+   "explain": "How far each painted color reaches into the part. With no limit, every color runs to the middle and gets its own walls and infill; with a limit, color is a skin of that depth over one core.",
+   "risk": "Too thin a skin can let the core's color show through, mostly in light colors over a dark core."
+  },
+  {
+   "key": "@base_filament",
+   "label": "Core filament",
+   "scope": "object",
+   "values": "@paint",
+   "limit": "core",
+   "needs": "@depth",
+   "slicer_label": "the object's filament",
+   "where": "the object's filament in the object list",
+   "explain": "The filament that fills the core behind the colored skin. Patches painted in the core's own color merge with the core, so the color covering most of the sides usually means the fewest walls.",
+   "risk": "Every color over a new core needs its own test. It only matters once color depth has a limit."
+  },
+  {
+   "key": "prime_volume",
+   "label": "Prime volume",
+   "scope": "print-wide",
+   "values": [
+    "30",
+    "20",
+    "15",
+    "10"
+   ],
+   "unit": "mm³",
+   "limit": "prime_volume",
+   "needs": "Prime tower",
+   "floor_key": "filament_minimal_purge_on_wipe_tower",
+   "slicer_label": "Prime volume",
+   "where": "Process › Multimaterial › Prime tower",
+   "explain": "Plastic pushed into the prime tower after each tool change so the nozzle prints cleanly when its color starts. Less makes a lighter tower and a shorter print.",
+   "risk": "Too little can leave gaps or a smear of the last color where a color starts."
+  },
+  {
+   "key": "wipe_tower_wall_type",
+   "label": "Prime tower walls",
+   "scope": "print-wide",
+   "values": [
+    "rectangle"
+   ],
+   "limit": "test",
+   "needs": "Prime tower",
+   "slicer_label": "Wall type",
+   "where": "Process › Multimaterial › Prime tower",
+   "off_by_default": "Try it only with a short tower or after a test: the ribs keep a tall tower from wobbling.",
+   "explain": "The shape of the prime tower's outer wall. A plain rectangle uses less plastic than the ribbed wall.",
+   "risk": "Ribs keep a tall tower from wobbling or being knocked over by the nozzle."
+  },
+  {
+   "key": "enable_prime_tower",
+   "label": "No prime tower",
+   "scope": "print-wide",
+   "values": [
+    "0"
+   ],
+   "limit": "test",
+   "needs": "Prime tower",
+   "slicer_label": "Prime tower › Enable",
+   "where": "Process › Multimaterial › Prime tower",
+   "off_by_default": "Shown to see what the tower costs; colors would start on the part itself.",
+   "explain": "Prints without a prime tower: each color starts on the part itself. It saves the most, and it's the riskiest.",
+   "risk": "The first lines of each color can come out thin, blobby or in the last color."
+  },
+  {
+   "key": "mmu_segmented_region_interlocking_depth",
+   "label": "Interlocking skin",
+   "scope": "print-wide",
+   "values": [
+    "1"
+   ],
+   "unit": "mm",
+   "limit": "color_depth",
+   "needs": "@depth",
+   "slicer_label": "Interlocking depth of a segmented region",
+   "where": "Process › Multimaterial › Advanced",
+   "off_by_default": "For grip between skin and core, not for saving plastic; it needs the 1 mm color depth to look right.",
+   "explain": "Alternates the skin between this depth and the color depth, layer by layer, so skin and core key into each other.",
+   "risk": "Every other layer has the thinner skin, so it needs the thinner depth's test to pass."
   }
  ]
 }

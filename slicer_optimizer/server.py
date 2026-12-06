@@ -1,4 +1,4 @@
-"""Local web app: open Bambu Studio projects, slice changes, compare runs.
+"""Local web app: open Bambu Studio and Snapmaker Orca projects, slice changes, compare runs.
 
     slicer-opt serve [PROJECT.3mf] [--port 8765]
     slicer-opt open [PROJECT.3mf ...]    # start the app if needed, open projects in the browser
@@ -11,13 +11,14 @@ from). Each project has its own page at /p/<id>/ and its API under /api/p/<id>/.
 One worker thread slices for every open project, one slice at a time, so the
 pages stay responsive and slices never compete for the CPU. Runs are stored per
 project file in the app data folder, so they survive restarts; the numbers
-themselves come from the slice cache (bambu.py). A project is read once into
+themselves come from the slice cache (slicing.py). A project is read once into
 memory; when the file changes on disk the page offers to reload it, and runs of
 the earlier version are kept but hidden.
 """
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import io
 import json
@@ -25,6 +26,7 @@ import mimetypes
 import os
 import queue
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -33,21 +35,26 @@ import time
 import traceback
 import uuid
 import zipfile
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
-from . import __version__, bambu, layers, metrics, paths, quality, settings
+from . import __version__, fmt, layers, metrics, paths, quality, settings, slicers, slicing, stores
 from .prints import ISSUES, OUTCOMES, PrintLog
 from .project3mf import Change, Project, ProjectError
 from .trial import PlannedChange, Trial, save_variant
 
-METRICS_VERSION = 12  # bump to recompute stored run metrics (from each run's own cached slice) on startup
+METRICS_VERSION = 15  # bump to recompute stored run metrics (from each run's own cached slice) on startup
 DATA = paths.data_dir()
 PACKAGE = Path(__file__).parent
 WEB = PACKAGE / "web"
 MAX_UPLOAD = 1 << 30
+MAX_BODY = 1 << 20       # a JSON request body; the largest the pages send is a few kB
+MAX_THUMBNAIL = 8 << 20  # a plate picture; the slicers save 512 px PNGs of well under 1 MB
 PENDING = ("queued", "slicing", "analysing")
+PROJECT_ID = re.compile(r"[0-9a-f]{16}")
+RUN_KEYS = ("id", "plate", "changes", "source_sha", "created")  # what every stored run has
 
 
 class NotFound(ProjectError):
@@ -91,8 +98,9 @@ def stale_code() -> bool:
 
 
 def studio_of(run: dict) -> str | None:
-    """The Bambu Studio version that measured a run: recorded on the run, or its cache folder's suffix."""
-    return run.get("bambu_studio") or bambu.version_of_folder(run.get("folder"))
+    """The slicer tag that measured a run (Bambu Studio: its version): recorded on the run, or its
+    cache folder's suffix."""
+    return run.get("bambu_studio") or slicing.version_of_folder(run.get("folder"))
 
 
 class Runs:
@@ -105,29 +113,33 @@ class Runs:
         self.lock = threading.RLock()
         self.runs: dict[str, dict] = {}
         self.source_sha: str | None = None  # the version that's loaded (App.load sets it)
-        self.studio: str | None = None      # the installed Bambu Studio (App.load and App.sync_version set it)
-        if self.file.exists():
-            for r in json.loads(self.file.read_text()).get("runs", []):
-                if r.get("status") not in ("done", "error", "cancelled"):
-                    r["status"] = "queued"
-                if r.get("changes") and r.get("kind") not in ("reference", "revert"):
-                    r["label"] = settings.change_label(r["changes"])  # names by setting, not by key
-                self.runs[r["id"]] = r
+        self.studio: str | None = None      # the installed slicer's tag (App.load and App.sync_version set it)
+        self.closed = False                 # the project was removed from the list: nothing more is written
+        stored = stores.read_json(self.file, {}, "list of runs").get("runs")
+        for r in stored if isinstance(stored, list) else []:
+            if not isinstance(r, dict) or any(k not in r for k in RUN_KEYS):
+                continue  # not a run this app wrote
+            if r.get("status") not in ("done", "error", "cancelled"):
+                r["status"] = "queued"
+            if r.get("changes") and r.get("kind") not in ("reference", "revert"):
+                r["label"] = settings.change_label(r["changes"])  # names by setting, not by key
+            self.runs[r["id"]] = r
 
     def save(self) -> None:
         with self.lock:
-            tmp = self.file.with_suffix(".tmp")
-            tmp.write_text(json.dumps({"runs": list(self.runs.values())}, indent=1))
-            tmp.replace(self.file)
+            if self.closed:
+                return  # a slice that was still running when the project was removed must not write over
+                        # what the project stores once its file is opened again
+            stores.write_json(self.file, {"runs": list(self.runs.values())})
 
     def measured_now(self, run: dict) -> bool:
-        """Whether a run's numbers compare with new slices: it isn't done yet, or the installed Bambu
-        Studio sliced it. Another version slices the same bytes to other times (02.08.04.57 vs
+        """Whether a run's numbers compare with new slices: it isn't done yet, or the installed slicer
+        sliced it. Another version slices the same bytes to other times (Bambu Studio 02.08.04.57 vs
         02.08.02.61: −16 s on the v7 rails), so mixing them would credit a setting with the difference."""
         return run.get("status") != "done" or self.studio is None or studio_of(run) in (None, self.studio)
 
     def current(self) -> list[dict]:
-        """Runs of the loaded version of the file, measured with the installed Bambu Studio, oldest first."""
+        """Runs of the loaded version of the file, measured with the installed slicer, oldest first."""
         with self.lock:
             return sorted((r for r in self.runs.values() if r["source_sha"] == self.source_sha and self.measured_now(r)),
                           key=lambda r: r["created"])
@@ -137,7 +149,7 @@ class Runs:
             return sum(1 for r in self.runs.values() if r["source_sha"] != self.source_sha)
 
     def other_version(self) -> list[dict]:
-        """Done runs of the loaded file measured with another Bambu Studio: hidden until re-measured."""
+        """Done runs of the loaded file measured with another slicer version: hidden until re-measured."""
         with self.lock:
             return sorted((r for r in self.runs.values() if r["source_sha"] == self.source_sha and not self.measured_now(r)),
                           key=lambda r: r["created"])
@@ -201,6 +213,8 @@ class Worker(threading.Thread):
     def run(self) -> None:
         while True:
             _, _, pid, run_id = self.q.get()
+            if self.hub.stopping:
+                return  # quitting: what's queued stays queued and runs next time
             app = self.hub.apps.get(pid)
             run = app.runs.runs.get(run_id) if app else None
             if run is None or run.get("status") != "queued":
@@ -211,6 +225,8 @@ class Worker(threading.Thread):
             except Exception as e:  # keep the worker alive; report on the run
                 if self.hub.stopping:
                     return  # quitting stopped this slice; it stays pending and runs next time
+                if app.closed:
+                    continue  # removed from the list, which stopped this slice: it runs when the file is opened again
                 try:
                     app.runs.update(run_id, status="error", error=f"{type(e).__name__}: {e}",
                                     trace=traceback.format_exc()[-2000:])
@@ -233,13 +249,15 @@ class App:
         self.prints = PrintLog(self.dir)
         self.extensions: dict[str, callable] = {}  # the designer registers its API routes here
         self.sections: dict[tuple, dict] = {}       # recent cross-sections
-        self.project: Project | None = None
+        self.project: Project | None = None        # None until load() has read the file
+        self.closed = False                         # Hub.forget took it off the list
         self.stat: tuple[int, int] | None = None
         self._disk: tuple[tuple[int, int], str] | None = None  # (stat, sha) of the file as last checked
-        from . import designer, optimize, overview
+        from . import designer, multicolor, optimize, overview
         designer.register(self)
         optimize.register(self)
         overview.register(self)
+        multicolor.register(self)
         # Hub._create calls load() once the hub knows this project, so the worker can find
         # the runs load() queues.
 
@@ -250,7 +268,14 @@ class App:
             data = self.path.read_bytes()
         except FileNotFoundError as e:
             raise ProjectError(f"{self.path} was moved or deleted") from e
-        project = Project(self.path, data=data)
+        try:
+            project = Project(self.path, data=data)
+            if not isinstance(project.print_settings, dict):
+                raise ProjectError(f"{self.path.name} is not a Bambu Studio or Snapmaker Orca project (its settings can't be read)")
+        except ProjectError:
+            raise
+        except Exception as e:  # a file from anywhere: broken XML or JSON inside, a zip Python can't unpack
+            raise ProjectError(f"{self.path.name} can't be read as a project ({type(e).__name__}: {e})") from e
         sha = _sha(data)
         with self.lock:
             self.project = project
@@ -259,7 +284,7 @@ class App:
             self.sections.clear()
             with self.runs.lock:
                 self.runs.source_sha = sha
-                self.runs.studio = paths.studio_version()
+                self.runs.studio = project.slicer.tag()
                 for r in self.runs.runs.values():
                     if r["source_sha"] != sha and r["status"] == "queued":
                         r["status"] = "cancelled"
@@ -276,7 +301,7 @@ class App:
             elif r["status"] != "done":
                 continue
             elif not self.runs.measured_now(r):
-                # Another Bambu Studio measured it. Only the current settings are sliced again on their
+                # Another version of the slicer measured it. Only the current settings are sliced again on their
                 # own (every comparison needs them); the rest wait behind the page's "Re-measure" note.
                 if not r["changes"]:
                     self.enqueue(r["id"], 0)
@@ -286,8 +311,8 @@ class App:
                 self.enqueue(r["id"], 2)
 
     def sync_version(self) -> None:
-        """Notice Bambu Studio updated (or downgraded) while the app runs: slice the current settings again."""
-        v = paths.studio_version()
+        """Notice the slicer updated (or downgraded) while the app runs: slice the current settings again."""
+        v = self.project.slicer.tag()
         with self.runs.lock:
             if v == self.runs.studio:
                 return
@@ -298,19 +323,25 @@ class App:
             self.enqueue(r["id"], 0)
 
     def remeasure(self) -> int:
-        """Slice every run hidden for another Bambu Studio version again, after your trials and searches."""
+        """Slice every run hidden for another slicer version again, after your trials and searches."""
         runs = self.runs.other_version()
         for r in runs:
             self.enqueue(r["id"], 2)
         return len(runs)
 
     def needs_slice(self, run: dict) -> bool:
-        """Asked for again: not measured (yet, or it failed), or measured with another Bambu Studio."""
+        """Asked for again: not measured (yet, or it failed), or measured with another slicer version."""
         return run["status"] in ("queued", "error", "cancelled") or not self.runs.measured_now(run)
 
     def usable(self, run: dict | None) -> bool:
-        """Done, with numbers from the installed Bambu Studio: safe to compare with other runs."""
+        """Done, with numbers from the installed slicer: safe to compare with other runs."""
         return run is not None and run.get("status") == "done" and self.runs.measured_now(run)
+
+    @property
+    def ready(self) -> bool:
+        """Whether the file has been read. The hub lists a project before load() finishes, so the
+        worker can find the runs load() queues; until then there is nothing to answer requests with."""
+        return self.project is not None
 
     def disk_state(self) -> str:
         """'same', 'changed' (the file on disk differs from what's loaded) or 'missing'."""
@@ -329,17 +360,16 @@ class App:
         return "same" if self._disk[1] == self.runs.source_sha else "changed"
 
     def _folder_ok(self, run: dict) -> bool:
-        folder = run.get("folder")
-        return bool(folder) and (Path(folder) / "result.json").exists()
+        return slicing.folder_complete(run.get("folder"))
 
-    def _own_slice(self, run: dict) -> bambu.SliceResult | None:
+    def _own_slice(self, run: dict) -> slicing.SliceResult | None:
         """The run's own slice, when only its metrics need recomputing: in its cache folder and from the
-        installed Bambu Studio (or none is installed to slice with). Read, never sliced again."""
+        installed slicer (or none is installed to slice with). Read, never sliced again."""
         folder = run.get("folder")
-        installed = paths.studio_version()
-        if not folder or (installed is not None and bambu.version_of_folder(folder) != installed):
+        installed = self.project.slicer.tag()
+        if not folder or (installed is not None and slicing.version_of_folder(folder) != installed):
             return None
-        return bambu.load_result(folder, run["plate"])
+        return slicing.load_result(folder, run["plate"])
 
     def enqueue(self, run_id: str, priority: int = 0) -> None:
         self.runs.update(run_id, status="queued")
@@ -364,24 +394,45 @@ class App:
         else:
             data = project.build(self.changes_of(run)) if run["changes"] else project.source_bytes()
             self.runs.update(run_id, status="slicing", started=time.time(), error=None, trace=None)
-            res = bambu.slice_bytes(data, run["plate"], repeats=2 if run["kind"] == "baseline" else 1)
+            res = slicing.slice_bytes(data, run["plate"], repeats=2 if run["kind"] == "baseline" else 1,
+                                      slicer=project.slicer)
             if run_id not in self.runs.runs:
                 return  # removed while slicing: the slice stays in the cache, nothing to analyse
             self.runs.update(run_id, status="analysing")
         t0 = time.monotonic()
         analysis = layers.load_or_build(res.folder, run["plate"])
-        analysis_s = time.monotonic() - t0
+        # what reading the G-code takes (not loading a reading kept from before): time estimates use it
+        analysis_s = analysis.get("build_s", time.monotonic() - t0)
+        feature_s, feature_from = res.feature_s, "slicer"
+        if not feature_s:
+            # Snapmaker Orca reports no time per feature: this app's time model (it matches the
+            # slicer's total to the second on the U1) splits it
+            feature_s, feature_from = analysis.get("time_by_feature") or {}, "model"
+        support_s = sum(v for k, v in feature_s.items() if k.startswith("Support"))
         self.runs.update(run_id, status="done", folder=str(res.folder), sha=res.sha256, bambu_studio=res.version, metrics={
             "v": METRICS_VERSION,
             "total_s": res.total_s, "model_s": res.model_s, "grams": res.grams,
-            "support_s": round(res.support_s, 2), "noise_s": res.noise_s, "samples": res.samples,
+            "support_s": round(support_s, 2), "noise_s": res.noise_s, "samples": res.samples,
             "tolerance_s": round(res.tolerance_s, 2), "wall_s": res.wall_s, "analysis_s": round(analysis_s, 2),
-            "feature_s": {k: round(v, 2) for k, v in res.feature_s.items()},
+            "feature_s": {k: round(v, 2) for k, v in feature_s.items()}, "feature_s_from": feature_from,
+            # counted from the toolpaths: the same as the slicer's figure where it writes one (owl 1756,
+            # column plate 80), and right where it writes none (no prime tower: 688 on a 4-head plate it read as 0)
+            "tool_changes": (analysis.get("filaments") or {}).get("tool_changes", res.tool_changes),
+            "pauses": analysis.get("pauses") or [],
+            "layers": res.layers,
+            "filament_g": {str(k): round(v, 3) for k, v in res.filament_g.items()},
+            # where the plastic goes (counted from the toolpaths), for multi-filament plates
+            "tower_g": (analysis.get("filaments") or {}).get("tower_g"),
+            "flush_g": (analysis.get("filaments") or {}).get("flush_g"),
+            "support_g": (analysis.get("filaments") or {}).get("support_g"),
+            "part_g": (analysis.get("filaments") or {}).get("part_g"),
             "near_cap_s": analysis["flow"]["near_cap_s"] if analysis["flow"]["cap"] else None,
             "flow_cap": analysis["flow"]["cap"],
             "cost": None if (c := metrics.filament_cost(res, analysis["filament"])) is None else round(c, 3),
             "filament": analysis["filament"].get("name"),
             "quality": analysis.get("quality"),
+            # presets a re-basing slicer (Snapmaker Orca) couldn't load: the slice then used the file's own values
+            "rebase_missing": list(getattr(res, "rebase_missing", None) or []),
         }, goals=metrics.run_metrics(res, analysis))
 
     # ---- API data ------------------------------------------------------------------
@@ -397,13 +448,22 @@ class App:
                              "overrides": o.overrides, "filament": pr.filament_for(o),
                              "parts": [{"id": x.id, "name": x.name, "overrides": x.overrides} for x in o.parts if x.overrides]})
             plates.append({"index": p.index, "name": p.name, "objects": objs, "settings": p.settings,
+                           "pause_notes": pr.pause_notes(p.index),
                            "thumbnail": _thumbnail_name(pr.source_bytes(), p.index) is not None})
         uploaded = bool(meta.get("uploaded"))
+        colours = pr.print_settings.get("filament_colour") or []
+        # a color goes into the page's style attributes: only a hex color gets there
+        filaments = [{"slot": i + 1, "name": n, "colour": fmt.safe_color(colours[i]) if i < len(colours) else None}
+                     for i, n in enumerate(pr.print_settings.get("filament_settings_id") or [])]
         return {"id": self.id, "name": meta.get("name") or pr.path.name, "path": str(pr.path),
                 "uploaded": uploaded, "save_dir": str(Path.home() / "Downloads") if uploaded else str(pr.path.parent),
-                "studio_version": pr.studio_version, "bambu_studio": bambu.studio_version(), "dialogs": paths.MAC,
+                "studio_version": pr.studio_version, "bambu_studio": pr.slicer.tag(), "dialogs": paths.MAC,
+                "slicer": {"id": pr.slicer.id, "name": pr.slicer.name, "version": pr.slicer.version(),
+                           "installed": pr.slicer.installed(), "hint": pr.slicer.setup_hint()},
+                "application": pr.application,
                 "printer": pr.print_settings.get("printer_settings_id"),
                 "process": pr.print_settings.get("print_settings_id"), "plates": plates,
+                "filaments": filaments,
                 "modified": pr.modified_vs_system(), "disk": self.disk_state()}
 
     def runs_view(self) -> dict:
@@ -416,7 +476,7 @@ class App:
                 "disk": self.disk_state(), "stale": stale_code()}
 
     def other_version_note(self) -> dict | None:
-        """The runs hidden because another Bambu Studio measured them, and what re-measuring would take.
+        """The runs hidden because another slicer version measured them, and what re-measuring would take.
         The time is an estimate: what slicing and reading them took then (with that version)."""
         runs = self.runs.other_version()
         if not runs:
@@ -426,8 +486,8 @@ class App:
             m = r.get("metrics") or {}
             wall = m.get("wall_s") or 0.0
             est += wall + (m["analysis_s"] if m.get("analysis_s") is not None else wall)
-        return {"n": len(runs), "versions": sorted({studio_of(r) or "unknown" for r in runs}),
-                "installed": self.runs.studio, "estimate_s": round(est)}
+        return {"n": len(runs), "versions": sorted({slicers.label_of(studio_of(r)) for r in runs}),
+                "installed": slicers.label_of(self.runs.studio), "estimate_s": round(est)}
 
     def keys(self, q: str, plate: int | None) -> list[dict]:
         pr = self.project
@@ -440,7 +500,7 @@ class App:
             v = pr.print_settings[k]
             if isinstance(v, list) and len(v) > 8:
                 continue
-            item = {"key": k, "print_wide": v, "group": pr.presets.group(k),
+            item = {"key": k, "print_wide": pr.used(k), "group": pr.presets.group(k),  # the value sliced, not only the file's
                     "default": pr.presets.process_default(k)}
             if objs:
                 item["objects"] = {o.id: pr.effective(k, o) for o in objs}
@@ -452,6 +512,7 @@ class App:
     def run_view(self, run: dict, base: dict | None = None) -> dict:
         view = {k: v for k, v in run.items() if k not in ("trace",)}
         view["bambu_studio"] = studio_of(run)
+        view["slicer_label"] = slicers.label_of(view["bambu_studio"]) if view["bambu_studio"] else None
         view["goals"] = self.goals_of(run, base)
         if self.hub.worker.current == (self.id, run["id"]):
             view["active"] = True
@@ -467,12 +528,12 @@ class App:
         """The run's quality aspects scored against the plate's current settings (quality.score)."""
         base = base if base is not None else self.baseline(run["plate"])
         if not (self.usable(run) and self.usable(base)):
-            return None  # never across Bambu Studio versions, nor against numbers being replaced
+            return None  # never across slicer versions, nor against numbers being replaced
         return quality.score((run.get("metrics") or {}).get("quality"), ((base or {}).get("metrics") or {}).get("quality"))
 
     def goals_of(self, run: dict, base: dict | None = None) -> dict | None:
         """The run's goals, with quality relative to the plate's current settings (100 = as good as now).
-        None until it's done, and for runs measured with another Bambu Studio."""
+        None until it's done, and for runs measured with another slicer version."""
         goals = run.get("goals")
         if goals is None or not self.usable(run):
             return None
@@ -491,16 +552,18 @@ class App:
         if run["source_sha"] != self.runs.source_sha:
             raise ProjectError("this run is from an earlier version of the file")
         if not self.runs.measured_now(run):
-            raise ProjectError(f"this run was measured with Bambu Studio {studio_of(run)}; "
-                               f"re-measure it with {self.runs.studio} first")
+            raise ProjectError(f"this run was measured with {slicers.label_of(studio_of(run))}; "
+                               f"re-measure it with {slicers.label_of(self.runs.studio)} first")
         dest_path = Path(os.path.expanduser(dest))
         if dest_path.suffix.lower() != ".3mf":
             dest_path = dest_path.with_name(dest_path.name + ".3mf")
+        if paths.same_file(dest_path, self.path):  # under any spelling (lid.3mf for Lid.3mf), before anything is sliced
+            raise ProjectError("refusing to overwrite the source project; pick another file name")
         project = self.project
         data = project.build(self.changes_of(run))
-        res = bambu.slice_bytes(data, run["plate"])  # from cache: same bytes, same numbers
+        res = slicing.slice_bytes(data, run["plate"], slicer=project.slicer)  # from cache: same bytes, same numbers
         base = self.baseline(run["plate"])
-        base_res = bambu.slice_bytes(project.source_bytes(), run["plate"])
+        base_res = slicing.slice_bytes(project.source_bytes(), run["plate"], slicer=project.slicer)
         planned = [PlannedChange(c, "print-wide" if c.object_id is None else f"object {c.object_id}", "", False)
                    for c in self.changes_of(run)]
         trial = Trial(run["plate"], planned, base_res, res, data)
@@ -511,17 +574,13 @@ class App:
         return {"saved": str(path), "provenance": str(prov), "baseline_run": base["id"] if base else None}
 
     def baseline(self, plate: int) -> dict | None:
-        """The plate's current-settings run; None while it only has another Bambu Studio's numbers."""
+        """The plate's current-settings run; None while it only has another slicer version's numbers."""
         run = self.runs.find(plate, [])
         return run if run is None or self.runs.measured_now(run) else None
 
     def thumbnail(self, plate: int, small: bool) -> bytes | None:
         data = self.project.source_bytes()
-        name = _thumbnail_name(data, plate, small)
-        if name is None:
-            return None
-        with zipfile.ZipFile(io.BytesIO(data)) as z:
-            return z.read(name)
+        return _read_thumbnail(data, _thumbnail_name(data, plate, small))
 
     def log_print(self, body: dict) -> dict:
         run = self.runs.runs.get(body.get("run_id") or "")
@@ -542,7 +601,7 @@ class App:
 
 
 def _thumbnail_name(data_or_path, plate: int, small: bool = False) -> str | None:
-    """The plate picture Bambu Studio saved in the project, if any."""
+    """The plate picture the slicer saved in the project, if any."""
     src = io.BytesIO(data_or_path) if isinstance(data_or_path, bytes) else data_or_path
     try:
         with zipfile.ZipFile(src) as z:
@@ -556,17 +615,32 @@ def _thumbnail_name(data_or_path, plate: int, small: bool = False) -> str | None
     return None
 
 
+def _read_thumbnail(data_or_path, name: str | None) -> bytes | None:
+    """The picture's bytes, or None when there is none or it's larger than any plate picture.
+
+    A zip entry says nothing reliable about its size until it's unpacked: a 300 kB file can hold
+    a "picture" of 300 MB, which the home page would ask for on every visit. So only
+    MAX_THUMBNAIL bytes are ever unpacked."""
+    if name is None:
+        return None
+    src = io.BytesIO(data_or_path) if isinstance(data_or_path, bytes) else data_or_path
+    try:
+        with zipfile.ZipFile(src) as z, z.open(name) as f:
+            picture = f.read(MAX_THUMBNAIL + 1)
+    except (OSError, KeyError, ValueError, EOFError, RuntimeError, NotImplementedError,
+            zipfile.BadZipFile, zlib.error):
+        return None  # a damaged or unreadable entry is no picture
+    return picture if len(picture) <= MAX_THUMBNAIL else None
+
+
 # ---- native dialogs ------------------------------------------------------------------
 
 def _osascript(lines: list[str], args: list[str]) -> str | None:
     """Run an AppleScript dialog. Returns its result, or None if the user cancelled."""
     if not paths.MAC:
         raise ProjectError("file dialogs need macOS; paste the file's path or drop the file instead")
-    cmd = ["osascript"]
-    for line in lines:
-        cmd += ["-e", line]
     try:
-        proc = subprocess.run(cmd + args, capture_output=True, text=True, timeout=900)
+        proc = subprocess.run(paths.osascript_command(lines, args), capture_output=True, text=True, timeout=900)
     except FileNotFoundError as e:
         raise ProjectError("the file dialog needs macOS (osascript); paste the file's path instead") from e
     except subprocess.TimeoutExpired as e:
@@ -582,20 +656,20 @@ def choose_project(start_dir: Path) -> str | None:
     return _osascript([
         "on run argv",
         "activate",
-        'return POSIX path of (choose file with prompt "Open a Bambu Studio project" '
+        'return POSIX path of (choose file with prompt "Open a Bambu Studio or Snapmaker Orca project" '
         'of type {"com.bambulab.3mf", "3mf"} default location (POSIX file (item 1 of argv) as alias))',
         "end run",
     ], [str(start_dir)])
 
 
-def choose_save_path(start_dir: Path, name: str) -> str | None:
+def choose_save_path(start_dir: Path, name: str, prompt: str = "Save this variant as") -> str | None:
     return _osascript([
         "on run argv",
         "activate",
-        'return POSIX path of (choose file name with prompt "Save this variant as" '
+        'return POSIX path of (choose file name with prompt (item 3 of argv) '
         "default name (item 2 of argv) default location (POSIX file (item 1 of argv) as alias))",
         "end run",
-    ], [str(start_dir), name])
+    ], [str(start_dir), name, prompt])
 
 
 # ---- open projects -------------------------------------------------------------------
@@ -618,40 +692,49 @@ class Hub:
         self.apps: dict[str, App] = {}
         self.lock = threading.RLock()
         self.dialog = threading.Lock()  # one native dialog at a time
+        self._tick_errors: dict[tuple, str] = {}  # the last failure logged per project and step
         self.quit = None  # set by make_server()
         self.stopping = False
         self.worker = Worker(self)
+        from .calibration import Calibrations
+        self.calibrations = Calibrations(DATA / "calibration.json")  # test prints, for every project
         if start_worker:
             self.worker.start()
             threading.Thread(target=self._tick, daemon=True).start()
 
     def _tick(self) -> None:
-        """Advance optimizations (measure, then combine) without anyone watching the page."""
+        """Advance optimizations and color plans (measure, then combine) without anyone watching the page."""
         while not self.stopping:
-            for app in list(self.apps.values()):
-                try:
-                    app.sync_version()
-                    app.optimizations.tick()
-                except Exception:  # a broken optimization must not stop the others
-                    traceback.print_exc()
+            self.tick_once()
             time.sleep(2)
+
+    def tick_once(self) -> None:
+        """One round over the open projects. Each step runs on its own: one that fails must not keep
+        the others, or the next project, from advancing (a color plan stood still behind a failing
+        optimization of the same project)."""
+        for app in list(self.apps.values()):
+            if not app.ready:
+                continue  # still reading its file
+            for what, step in (("checking the slicer's version", lambda: app.sync_version()),
+                               ("advancing its optimizations", lambda: app.optimizations.tick()),
+                               ("advancing its color plans", lambda: app.colorplans.tick())):
+                try:
+                    step()
+                    self._tick_errors.pop((app.id, what), None)
+                except Exception as e:
+                    # logged when it starts and when it changes, not every two seconds
+                    if self._tick_errors.get((app.id, what)) != repr(e):
+                        self._tick_errors[(app.id, what)] = repr(e)
+                        print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {app.path.name}: {what} failed:\n"
+                              f"{traceback.format_exc()}", file=sys.stderr, flush=True)
 
     # -- project metadata (DATA/projects/<id>/project.json) --
 
     def meta(self, pid: str) -> dict:
-        f = DATA / "projects" / pid / "project.json"
-        try:
-            return json.loads(f.read_text())
-        except (OSError, ValueError):
-            return {}
+        return stores.read_json(DATA / "projects" / pid / "project.json", {}, "project record")
 
     def _write_meta(self, pid: str, **fields) -> None:
-        d = DATA / "projects" / pid
-        d.mkdir(parents=True, exist_ok=True)
-        meta = {**self.meta(pid), **fields}
-        tmp = d / "project.json.tmp"
-        tmp.write_text(json.dumps(meta, indent=1))
-        tmp.replace(d / "project.json")
+        stores.write_json(DATA / "projects" / pid / "project.json", {**self.meta(pid), **fields})
 
     # -- opening --
 
@@ -678,14 +761,18 @@ class Hub:
         return app
 
     def get(self, pid: str) -> App:
-        if not re.fullmatch(r"[0-9a-f]{16}", pid or ""):
+        """The project with this id, opened if the app knows its file. It may still be reading the
+        file (App.ready): another request opened it a moment ago."""
+        if not PROJECT_ID.fullmatch(pid or ""):
             raise NotFound("no such project")
         app = self.apps.get(pid)
         if app is not None:
             return app
         meta = self.meta(pid)
-        if not meta.get("path"):
+        if not isinstance(meta.get("path"), str) or not meta["path"]:
             raise NotFound("this project isn't in the app's list; open the file again")
+        if meta.get("hidden"):  # a page left open on it must not bring it, and its slices, back
+            raise NotFound("this project was removed from the list; open the file again")
         path = Path(meta["path"])
         if not path.exists():
             raise NotFound(f"{path} was moved or deleted; open it from its new place")
@@ -706,8 +793,9 @@ class Hub:
         return app
 
     def upload(self, name: str, stream, length: int) -> App:
-        name = Path(name or "").name.strip()
-        if not name.lower().endswith(".3mf"):
+        """Keep a copy of a dropped file and open it. Whatever goes wrong, no copy stays behind."""
+        name = re.sub(r"[\x00-\x1f/]", "_", Path(name or "").name.strip())
+        if Path(name).suffix.lower() != ".3mf":  # the name it is kept under: ".3mf" alone has no name
             raise ProjectError(f"{name or 'that file'} is not a .3mf project")
         if length <= 0:
             raise ProjectError("the file is empty")
@@ -715,31 +803,44 @@ class Hub:
             raise ProjectError("the file is larger than 1 GB")
         (DATA / "uploads").mkdir(parents=True, exist_ok=True)
         h = hashlib.sha256()
-        with tempfile.NamedTemporaryFile(dir=DATA / "uploads", suffix=".part", delete=False) as tmp:
-            left = length
-            while left > 0:
-                chunk = stream.read(min(left, 1 << 20))
-                if not chunk:
-                    break
-                h.update(chunk)
-                tmp.write(chunk)
-                left -= len(chunk)
-        tmp_path = Path(tmp.name)
-        if left:
-            tmp_path.unlink(missing_ok=True)
-            raise ProjectError("the upload stopped before the whole file arrived")
+        fd, tmp_name = tempfile.mkstemp(dir=DATA / "uploads", suffix=".part")
+        tmp_path = Path(tmp_name)
         try:
-            Project(tmp_path)  # refuse anything that isn't a Bambu Studio project before keeping it
-        except ProjectError as e:
+            left = length
+            with os.fdopen(fd, "wb") as out:
+                while left > 0:
+                    chunk = stream.read(min(left, 1 << 20))
+                    if not chunk:
+                        break
+                    h.update(chunk)
+                    out.write(chunk)
+                    left -= len(chunk)
+            if left:
+                raise ProjectError("the upload stopped before the whole file arrived")
+            try:  # refuse anything that isn't a slicer project before keeping it
+                if not isinstance(Project(tmp_path).print_settings, dict):
+                    raise ProjectError(f"{name} is not a Bambu Studio or Snapmaker Orca project (its settings can't be read)")
+            except ProjectError as e:
+                raise ProjectError(str(e).replace(tmp_path.name, name)) from e
+            except Exception as e:  # broken XML or JSON inside, a zip Python can't unpack
+                raise ProjectError(f"{name} can't be read as a project ({type(e).__name__}: {e})") from e
+            dest = DATA / "uploads" / h.hexdigest()[:12] / name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            fresh = not dest.exists()  # otherwise the same file was dropped before: same project, same runs
+            if fresh:
+                os.replace(tmp_path, dest)
+        finally:
             tmp_path.unlink(missing_ok=True)
-            raise ProjectError(str(e).replace(tmp_path.name, name)) from e
-        dest = DATA / "uploads" / h.hexdigest()[:12] / re.sub(r"[\x00-\x1f/]", "_", name)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        if dest.exists():
-            tmp_path.unlink()  # the same file was dropped before: same project, same runs
-        else:
-            os.replace(tmp_path, dest)
-        return self.open(dest, name=name, uploaded=True)
+        try:
+            return self.open(dest, name=name, uploaded=True)
+        except BaseException:
+            if fresh:  # it couldn't be opened after all: don't keep what nothing points at
+                dest.unlink(missing_ok=True)
+                try:
+                    dest.parent.rmdir()
+                except OSError:
+                    pass
+            raise
 
     def pick(self) -> App | None:
         if not self.dialog.acquire(blocking=False):
@@ -755,10 +856,18 @@ class Hub:
         return self.open(Path(chosen)) if chosen else None
 
     def forget(self, pid: str) -> None:
-        """Take a project off the home page. Its runs and print log stay in the data folder."""
-        if not (DATA / "projects" / pid / "project.json").exists():
+        """Take a project off the home page and stop slicing for it. Its runs and print log stay in
+        the data folder; what was still waiting stays queued, and continues when the file is opened again."""
+        if not PROJECT_ID.fullmatch(pid or "") or not (DATA / "projects" / pid / "project.json").exists():
             raise NotFound("no such project")
-        self._write_meta(pid, hidden=True)
+        with self.lock:
+            self._write_meta(pid, hidden=True)
+            app = self.apps.pop(pid, None)  # the worker skips the runs of a project the hub doesn't have
+        if app is not None:
+            app.closed = app.runs.closed = True
+            current = self.worker.current
+            if current and current[0] == pid:
+                slicing.stop_all()  # its slice in progress; the worker leaves the run as it is
 
     # -- views --
 
@@ -776,10 +885,12 @@ class Hub:
         for f in root.glob("*/project.json") if root.exists() else []:
             pid = f.parent.name
             meta = self.meta(pid)
-            if not meta.get("path") or meta.get("hidden"):
+            if not isinstance(meta.get("path"), str) or not meta["path"] or meta.get("hidden"):
                 continue
             path = Path(meta["path"])
             app = self.apps.get(pid)
+            if app is not None and not app.ready:
+                app = None  # still reading its file: listed as not open yet
             item = {"id": pid, "path": str(path), "name": meta.get("name") or path.name,
                     "folder": str(path.parent), "opened": meta.get("opened") or f.stat().st_mtime,
                     "uploaded": bool(meta.get("uploaded")), "exists": path.exists(), "open": app is not None}
@@ -796,33 +907,87 @@ class Hub:
         """Open the projects that still had slices waiting when the app last stopped."""
         opened = []
         root = DATA / "projects"
-        for f in root.glob("*/runs.json") if root.exists() else []:
-            try:
-                runs = json.loads(f.read_text()).get("runs", [])
-            except ValueError:
+        for f in sorted(root.glob("*/runs.json")) if root.exists() else []:
+            pid = f.parent.name
+            runs = stores.read_json(f, {}, "list of runs").get("runs")
+            if not any(isinstance(r, dict) and r.get("status") in PENDING for r in (runs if isinstance(runs, list) else [])):
                 continue
-            if any(r.get("status") in PENDING for r in runs):
-                try:
-                    opened.append(self.get(f.parent.name).path.name)
-                except ProjectError:
-                    pass  # the file is gone; its runs stay as they are
+            meta = self.meta(pid)
+            if meta.get("hidden"):
+                continue  # removed from the list: its slices wait until the file is opened again
+            try:
+                opened.append(self.get(pid).path.name)
+            except Exception as e:
+                # The file is gone, isn't a project any more, or one of the project's own records
+                # can't be read. Its runs stay as they are; the app starts for every other project.
+                what = meta.get("path") if isinstance(meta.get("path"), str) else f"project {pid}"
+                why = str(e) if isinstance(e, ProjectError) else f"{type(e).__name__}: {e}"
+                print(f"slicer-optimizer: not continuing the slices of {what}: {why}", file=sys.stderr, flush=True)
         return opened
 
     def thumbnail(self, pid: str) -> bytes | None:
         """The first plate's picture (512 px), from the open project or the file on disk."""
         app = self.apps.get(pid)
-        if app is not None:
+        if app is not None and app.ready:
             first = next((p.index for p in app.project.plates if p.object_ids), 1)
             return app.thumbnail(first, small=False)
-        path = Path(self.meta(pid).get("path") or "")
-        if not path.is_file():
+        path = self.meta(pid).get("path")  # not open, or still reading its file: from the file itself
+        path = Path(path) if isinstance(path, str) and path else None
+        if path is None or not path.is_file():
             return None
         for plate in range(1, 9):
             name = _thumbnail_name(path, plate, small=False)
             if name:
-                with zipfile.ZipFile(path) as z:
-                    return z.read(name)
+                return _read_thumbnail(path, name)
         return None
+
+
+# ---- what every answer carries ---------------------------------------------------------
+
+# The pages show names and values from project files that come from anywhere. These keep a
+# page that slipped something through from doing much with it: no framing by another site,
+# no guessing a file's type, no address of this app sent along anywhere.
+SECURITY_HEADERS = (("X-Content-Type-Options", "nosniff"), ("X-Frame-Options", "DENY"),
+                    ("Referrer-Policy", "no-referrer"))
+_IMPORT_MAP = re.compile(rb"""<script\b[^>]*\btype\s*=\s*["']?importmap["']?[^>]*>(.*?)</script\s*>""", re.S | re.I)
+_csp: tuple | None = None  # (index.html's time and size, the policy made for it)
+
+
+def content_security_policy() -> str:
+    """Everything from the app itself (three.js and the fonts are bundled in web/vendor), plus
+    the one inline block the project page has: its import map, allowed by its hash. The hash is read from web/index.html
+    as it is on disk now (the pages are served from disk, so they can change under a running app)."""
+    global _csp
+    page = WEB / "index.html"
+    try:
+        st = page.stat()
+        key = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        key = None
+    if _csp is None or _csp[0] != key:
+        inline = ""
+        try:
+            found = _IMPORT_MAP.search(page.read_bytes()) if key else None
+        except OSError:
+            found = None
+        if found:
+            # a browser reads line ends as \n before it hashes the block
+            text = found.group(1).replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+            inline = f" 'sha256-{base64.b64encode(hashlib.sha256(text).digest()).decode()}'"
+        _csp = (key, "; ".join([
+            "default-src 'self'",
+            f"script-src 'self'{inline}",
+            "style-src 'self'",
+            "style-src-attr 'unsafe-inline'",
+            "font-src 'self'",
+            "img-src 'self' data: blob:",
+            "connect-src 'self'",
+            "object-src 'none'",
+            "base-uri 'none'",
+            "form-action 'self'",
+            "frame-ancestors 'none'",
+        ]))
+    return _csp[1]
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -832,7 +997,16 @@ class Handler(BaseHTTPRequestHandler):
         if os.environ.get("SLICER_OPT_LOG_REQUESTS"):
             print(f"{time.strftime('%H:%M:%S')} {self.headers.get('User-Agent', '-')[:60]!r} {fmt % args}", flush=True)
 
+    def end_headers(self):
+        # on every answer, the ones http.server writes itself (501 for a method it doesn't know) included
+        for name, value in SECURITY_HEADERS:
+            self.send_header(name, value)
+        self.send_header("Content-Security-Policy", content_security_policy())
+        super().end_headers()
+
     def _send(self, code: int, body: bytes, ctype: str, cache: str = "no-store") -> None:
+        if ctype.startswith("text/") and "charset" not in ctype:
+            ctype += "; charset=utf-8"  # the pages are UTF-8; without it a browser guesses
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
@@ -851,7 +1025,12 @@ class Handler(BaseHTTPRequestHandler):
         if n and (self.headers.get("Content-Type") or "").split(";")[0].strip().lower() != "application/json":
             # a text/plain body needs no CORS preflight, so another site's page could send one
             raise WrongMediaType("send the request body as application/json")
-        return json.loads(self.rfile.read(n) or b"{}")
+        if not 0 <= n <= MAX_BODY:
+            raise ProjectError("the request body is too large" if n > 0 else "the request's Content-Length is negative")
+        body = json.loads(self.rfile.read(n) or b"{}")
+        if not isinstance(body, dict):
+            raise ProjectError("send the request body as a JSON object")
+        return body
 
     def _foreign(self, method: str) -> str | None:
         """Why a request can't be from this app's own pages or tools, if it can't.
@@ -881,7 +1060,7 @@ class Handler(BaseHTTPRequestHandler):
             self._error(404, str(e))
         except WrongMediaType as e:
             self._error(415, str(e))
-        except (ProjectError, ValueError, KeyError, FileNotFoundError, bambu.SliceError) as e:
+        except (ProjectError, ValueError, KeyError, FileNotFoundError, slicing.SliceError) as e:
             self._error(400, str(e))
         except Exception as e:
             print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {method} {self.path} failed:\n{traceback.format_exc()}",
@@ -905,6 +1084,8 @@ class Handler(BaseHTTPRequestHandler):
 
         if method == "GET" and (not parts or parts == ["index.html"]):
             return self._static("home.html")
+        if not parts:
+            return self._error(404, "not found")
         if method == "GET" and parts[0] == "p" and len(parts) == 2:
             return self._static("index.html")  # the project page; it reads its id from the URL
         if method == "GET" and parts[0] == "web":
@@ -916,10 +1097,11 @@ class Handler(BaseHTTPRequestHandler):
         route = parts[1:]
 
         if route == ["health"] and method == "GET":
-            # code: what the launcher compares with the code on disk; busy: slices waiting or running,
-            # which a restart would stop (they start again from zero)
+            # code: what the launcher compares with the code on disk; package: where that code is, so a
+            # launcher of another copy of the tool leaves this app alone; busy: slices waiting or
+            # running, which a restart would stop (they start again from zero)
             return self._json({"app": "slicer-optimizer", "version": __version__, "pid": os.getpid(),
-                               "code": CODE, "busy": hub.waiting()})
+                               "code": CODE, "package": str(PACKAGE.resolve()), "busy": hub.waiting()})
         if route == ["quit"] and method == "POST":
             self._json({"quitting": True, "stopped_waiting": hub.waiting()})
             if hub.quit:
@@ -928,19 +1110,20 @@ class Handler(BaseHTTPRequestHandler):
         if route[:1] == ["projects"]:
             return self._projects(method, route[1:])
         if len(route) >= 2 and route[0] == "p":
-            return self._project(hub.get(route[1]), method, route[2:], qs)
+            app = hub.get(route[1])
+            if not app.ready:  # another request opened it and its file is still being read; the page asks again
+                return self._error(503, "the project is still opening")
+            return self._project(app, method, route[2:], qs)
         return self._error(404, "unknown API route")
 
     def _projects(self, method: str, route: list[str]) -> None:
         hub = self.hub
         if not route and method == "GET":
-            try:
-                studio = bambu.studio_version()
-            except bambu.SliceError:
-                studio = None
+            found = [{"id": x.id, "name": x.name, "version": x.version(), "installed": x.installed(),
+                      "cli": str(x.cli()), "hint": x.setup_hint()} for x in slicers.ALL]
             return self._json({"projects": hub.recent(), "waiting": hub.waiting(), "home": str(Path.home()),
-                               "bambu_studio": studio, "bambu_cli": str(bambu.cli_path()),
-                               "setup_hint": paths.setup_hint(), "dialogs": paths.MAC, "stale": stale_code()})
+                               "slicers": found, "setup_hint": paths.setup_hint(), "dialogs": paths.MAC,
+                               "stale": stale_code()})
         if not route and method == "POST":
             app = hub.open(str(self._body().get("path") or ""))
             return self._json({"id": app.id, "name": app.path.name})
@@ -952,7 +1135,7 @@ class Handler(BaseHTTPRequestHandler):
             app = hub.upload(name, self.rfile, int(self.headers.get("Content-Length") or 0))
             return self._json({"id": app.id, "name": name})
         if len(route) == 2 and route[1] == "thumbnail" and method == "GET":
-            png = hub.thumbnail(route[0]) if re.fullmatch(r"[0-9a-f]{16}", route[0]) else None
+            png = hub.thumbnail(route[0]) if PROJECT_ID.fullmatch(route[0]) else None
             return self._send(200, png, "image/png", "max-age=60") if png else self._error(404, "no picture")
         if len(route) == 1 and method == "DELETE":
             hub.forget(route[0])
@@ -1030,7 +1213,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(layers.load_or_build(folder, run["plate"]))
             if len(route) == 4 and route[2] == "layer":
                 analysis = layers.load_or_build(folder, run["plate"])
-                return self._send(200, layers.layer_blob(folder, run["plate"], analysis, int(route[3])),
+                index = int(route[3])
+                if not 0 <= index < len(analysis["layers"]):  # -1 would read as the last layer
+                    return self._error(404, "no such layer")
+                return self._send(200, layers.layer_blob(folder, run["plate"], analysis, index),
                                   "application/octet-stream")
             if route[2:] == ["section"]:
                 from . import section
@@ -1086,9 +1272,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(403, "forbidden")
         if not path.is_file():
             return self._error(404, "not found")
-        ctype = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
-        if path.suffix == ".js":
-            ctype = "text/javascript"
+        ctype = {".js": "text/javascript", ".mjs": "text/javascript", ".css": "text/css",
+                 ".woff2": "font/woff2"}.get(path.suffix) or mimetypes.guess_type(path.name)[0] or "application/octet-stream"
         self._send(200, path.read_bytes(), ctype)
 
 
@@ -1136,15 +1321,13 @@ def running_instance() -> dict | None:
 
 def referenced_slices() -> set[str]:
     """Names of the cache folders that runs point at, over every project in the data folder
-    (runs of earlier file versions and of other Bambu Studio versions included)."""
+    (runs of earlier file versions and of other slicer versions included)."""
     names = set()
     root = DATA / "projects"
     for f in root.glob("*/runs.json") if root.exists() else []:
-        try:
-            runs = json.loads(f.read_text()).get("runs", [])
-        except (OSError, ValueError):
-            continue
-        names.update(Path(r["folder"]).name for r in runs if r.get("folder"))
+        runs = stores.read_json(f, {}, "list of runs").get("runs")
+        names.update(Path(r["folder"]).name for r in (runs if isinstance(runs, list) else [])
+                     if isinstance(r, dict) and isinstance(r.get("folder"), str) and r["folder"])
     return names
 
 
@@ -1165,7 +1348,7 @@ def _take_lock(port: int):
 
 def serve(project_path: Path | None = None, port: int = 8765, host: str = "127.0.0.1") -> None:
     lock = _take_lock(port)
-    bambu.cleanup_work_dirs()
+    slicing.cleanup_work_dirs()
     try:
         httpd, hub = make_server(port, host)
     except OSError as e:
@@ -1174,21 +1357,33 @@ def serve(project_path: Path | None = None, port: int = 8765, host: str = "127.0
                                f"(slicer-opt open), or pick another with --port") from e
         raise
     url = f"http://{host}:{httpd.server_address[1]}"
-    resumed = hub.resume_pending()
-    if resumed:
-        print(f"slicer-optimizer: continuing slices for {', '.join(resumed)}", flush=True)
-    if project_path is not None:
-        app = hub.open(project_path)
-        print(f"slicer-optimizer: {app.path.name} at {url}/p/{app.id}/", flush=True)
-    print(f"slicer-optimizer: {url}  (Ctrl-C or the Quit button to stop)", flush=True)
+
+    def terminate(signum, frame):
+        raise KeyboardInterrupt  # `kill`, Activity Monitor's Quit: leave like Ctrl-C, through the cleanup below
+
+    previous = None
+    if threading.current_thread() is threading.main_thread():  # only the main thread may set a handler
+        previous = signal.signal(signal.SIGTERM, terminate)
     try:
+        # From here on a slice may be running (resume_pending starts the worker's queue), so every
+        # way out goes through the cleanup: a slicer left behind would slice on for minutes, next
+        # to the one the app starts when it's opened again.
+        resumed = hub.resume_pending()
+        if resumed:
+            print(f"slicer-optimizer: continuing slices for {', '.join(resumed)}", flush=True)
+        if project_path is not None:
+            app = hub.open(project_path)
+            print(f"slicer-optimizer: {app.path.name} at {url}/p/{app.id}/", flush=True)
+        print(f"slicer-optimizer: {url}  (Ctrl-C or the Quit button to stop)", flush=True)
         httpd.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
         hub.stopping = True
-        stopped = bambu.stop_all()
+        stopped = slicing.stop_all()
         httpd.server_close()
         os.close(lock)
+        if previous is not None:
+            signal.signal(signal.SIGTERM, previous)
         print("slicer-optimizer: stopped" + (f" (stopped {stopped} slice in progress; it continues next time)"
                                               if stopped else ""), flush=True)

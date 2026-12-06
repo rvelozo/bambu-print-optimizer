@@ -19,6 +19,25 @@ PRINT_SETTINGS = {
     "version": "02.08.04.57",
 }
 
+# A Snapmaker U1 project: per-variant lists with two entries (standard, high_flow), four filaments
+U1_SETTINGS = {
+    "different_settings_to_system": ["sparse_infill_density", "", "", "", "", ""],
+    "filament_colour": ["#FFFFFF", "#BF9573", "#1C1A18", "#795A4D"],
+    "filament_max_volumetric_speed": ["15", "15", "15", "15"],
+    "filament_minimal_purge_on_wipe_tower": ["15", "15", "15", "15"],
+    "filament_settings_id": ["PLA @U1", "PLA @U1", "PLA @U1", "PLA @U1"],
+    "inherits_group": ["0.20mm Standard @Snapmaker U1 (0.4 nozzle)", "", "", "", "", ""],
+    "mmu_segmented_region_max_width": "0",
+    "nozzle_volume_type": ["standard", "standard", "standard", "standard"],
+    "outer_wall_speed": ["200", "500"],
+    "prime_volume": "45",
+    "print_settings_id": "0.2mm layer height, 2 walls and 8% infill",
+    "printer_flow_support": ["standard", "high_flow"],
+    "printer_settings_id": "Snapmaker U1 (0.4 nozzle)",
+    "sparse_infill_density": "8%",
+    "version": "2.4.0",
+}
+
 MODEL_SETTINGS = """<?xml version="1.0" encoding="UTF-8"?>
 <config>
   <object id="6">
@@ -77,7 +96,8 @@ MODEL_SETTINGS = """<?xml version="1.0" encoding="UTF-8"?>
 """
 
 
-def make_project(path: Path) -> Path:
+def make_project(path: Path, settings: dict | None = None) -> Path:
+    """The synthetic project; `settings` replaces its project settings (a U1 project, say)."""
     with zipfile.ZipFile(path, "w") as z:
         z.writestr(zipfile.ZipInfo("[Content_Types].xml", (2026, 10, 12, 12, 52, 0)),
                    b'<?xml version="1.0"?><Types/>', compress_type=zipfile.ZIP_DEFLATED)
@@ -86,7 +106,7 @@ def make_project(path: Path) -> Path:
         z.writestr(zipfile.ZipInfo("3D/3dmodel.model", (2026, 10, 12, 12, 52, 0)),
                    b"<model>" + b"v" * 5000 + b"</model>", compress_type=zipfile.ZIP_DEFLATED)
         z.writestr(zipfile.ZipInfo("Metadata/project_settings.config", (2026, 10, 12, 12, 52, 0)),
-                   (json.dumps(PRINT_SETTINGS, indent=4) + "\n").encode(), compress_type=zipfile.ZIP_DEFLATED)
+                   (json.dumps(settings or PRINT_SETTINGS, indent=4) + "\n").encode(), compress_type=zipfile.ZIP_DEFLATED)
         z.writestr(zipfile.ZipInfo("Metadata/model_settings.config", (2026, 10, 12, 12, 52, 0)),
                    MODEL_SETTINGS.encode(), compress_type=zipfile.ZIP_DEFLATED)
         z.writestr(zipfile.ZipInfo("Metadata/assembly_step.json", (2026, 10, 12, 12, 52, 0)),

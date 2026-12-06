@@ -2,7 +2,18 @@
 
 from __future__ import annotations
 
+import re
+
 MINUS = "−"
+_COLOR = re.compile(r"#[0-9a-fA-F]{6}(?:[0-9a-fA-F]{2})?\Z")
+
+
+def safe_color(value) -> str | None:
+    """A filament color as the slicers write it (#RRGGBB or #RRGGBBAA), or None.
+
+    Project files come from anywhere, and a color ends up in the page's style
+    attributes and in canvas colors: anything else than a hex color is dropped."""
+    return value if isinstance(value, str) and _COLOR.match(value) else None
 
 
 def dur(seconds: float) -> str:

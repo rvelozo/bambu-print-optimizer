@@ -19,6 +19,10 @@ from .project3mf import Project, ProjectError
 CATALOG = json.loads((Path(__file__).parent / "catalog.json").read_text())
 GOALS = CATALOG["goals"]
 KNOBS = {k["key"]: k for k in CATALOG["knobs"]}
+# Multi-color settings (the Colors tab): kept out of Optimize and Designer, named like the others
+COLOR_KNOBS = {k["key"]: k for k in CATALOG.get("color_knobs", [])}
+for _k, _v in COLOR_KNOBS.items():
+    KNOBS.setdefault(_k, _v)
 
 
 def _norm(v) -> str | None:
@@ -36,8 +40,8 @@ def current_value(project: Project, plate: int, key: str, scope: str) -> str | N
         if key.startswith("filament_"):
             values = {_norm(project.filament_value(key, o)) for o in project.objects_on_plate(plate)}
             return values.pop() if len(values) == 1 else None
-        return _norm(project.active(project.print_settings.get(key)))
-    values = {_norm(project.active(project.effective(key, o)[0])) for o in project.objects_on_plate(plate)}
+        return _norm(project.active(project.used(key), key))   # what the slicer slices with, not just the file's
+    values = {_norm(project.active(project.effective(key, o)[0], key)) for o in project.objects_on_plate(plate)}
     return values.pop() if len(values) == 1 else None
 
 
@@ -47,7 +51,7 @@ def catalog_for(project: Project, plate: int) -> list[dict]:
         if not project.has_key(k["key"]):
             continue
         out.append({**k, "current": current_value(project, plate, k["key"], k["scope"]),
-                    "default": _norm(project.active(project.presets.process_default(k["key"])))})
+                    "default": _norm(project.active(project.presets.process_default(k["key"]), k["key"]))})
     return out
 
 

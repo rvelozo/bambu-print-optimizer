@@ -35,7 +35,7 @@ $pb -c "Add :CFBundleShortVersionString string $(sed -n 's/^__version__ = "\(.*\
 $pb -c "Delete :CFBundleDocumentTypes" "$plist"
 $pb -c "Add :CFBundleDocumentTypes array" "$plist"
 $pb -c "Add :CFBundleDocumentTypes:0 dict" "$plist"
-$pb -c "Add :CFBundleDocumentTypes:0:CFBundleTypeName string Bambu Studio project" "$plist"
+$pb -c "Add :CFBundleDocumentTypes:0:CFBundleTypeName string 3MF project" "$plist"
 $pb -c "Add :CFBundleDocumentTypes:0:CFBundleTypeRole string Viewer" "$plist"
 $pb -c "Add :CFBundleDocumentTypes:0:LSHandlerRank string Alternate" "$plist"
 $pb -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes array" "$plist"

@@ -1,12 +1,16 @@
-"""Where Bambu Studio and the app's own files live, per operating system.
+"""Where the slicers and the app's own files live, per operating system.
 
-macOS works out of the box with Bambu Studio in /Applications. On Windows and
-Linux, tell the app where Bambu Studio is with environment variables:
+macOS works out of the box with Bambu Studio and Snapmaker Orca in
+/Applications. On Windows and Linux, tell the app where they are with
+environment variables:
 
     BAMBU_STUDIO_CLI       the Bambu Studio executable (the one that takes --slice)
     BAMBU_STUDIO_PROFILES  its resources/profiles folder (Bambu's system presets)
     BAMBU_STUDIO_VERSION   its version, for example 02.08.04.57 (macOS reads it
                            from the app; slices are cached per version)
+    SNAPMAKER_ORCA_CLI, SNAPMAKER_ORCA_PROFILES, SNAPMAKER_ORCA_VERSION
+                           the same for Snapmaker Orca (SNAPMAKER_ORCA_APP moves
+                           the macOS app)
 
 The app's own folders can be moved with SLICER_OPT_DATA, SLICER_OPT_CACHE and
 SLICER_OPT_LOG. Defaults:
@@ -103,6 +107,66 @@ def setup_hint() -> str:
     if MAC:
         return "install Bambu Studio in /Applications, or set BAMBU_STUDIO_APP to where it is"
     return "set BAMBU_STUDIO_CLI, BAMBU_STUDIO_PROFILES and BAMBU_STUDIO_VERSION (see the README)"
+
+
+# ---- Snapmaker Orca --------------------------------------------------------------------
+
+def snapmaker_app() -> Path:
+    """The macOS app bundle (SNAPMAKER_ORCA_APP overrides /Applications/Snapmaker Orca.app)."""
+    return _env("SNAPMAKER_ORCA_APP") or Path("/Applications/Snapmaker Orca.app")
+
+
+def snapmaker_cli() -> Path:
+    if (p := _env("SNAPMAKER_ORCA_CLI")) is not None:
+        return p
+    return snapmaker_app() / "Contents" / "MacOS" / "Snapmaker_Orca"
+
+
+def snapmaker_profiles() -> Path:
+    if (p := _env("SNAPMAKER_ORCA_PROFILES")) is not None:
+        return p
+    return snapmaker_app() / "Contents" / "Resources" / "profiles"
+
+
+def snapmaker_version() -> str | None:
+    if v := os.environ.get("SNAPMAKER_ORCA_VERSION"):
+        return v.strip()
+    try:
+        with open(snapmaker_app() / "Contents" / "Info.plist", "rb") as f:
+            return plistlib.load(f).get("CFBundleShortVersionString") or None
+    except OSError:
+        return None
+
+
+def snapmaker_setup_hint() -> str:
+    if MAC:
+        return "install Snapmaker Orca in /Applications, or set SNAPMAKER_ORCA_APP to where it is"
+    return "set SNAPMAKER_ORCA_CLI, SNAPMAKER_ORCA_PROFILES and SNAPMAKER_ORCA_VERSION (see the README)"
+
+
+def same_file(a, b) -> bool:
+    """Whether two paths name one file on disk, however they are spelled.
+
+    Comparing resolved paths as text misses another spelling of the same file on
+    a volume that ignores case or Unicode form (Lid.3mf and lid.3mf on macOS).
+    False when either doesn't exist."""
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
+def osascript_command(lines: list[str], args: list[str]) -> list[str]:
+    """The command that runs an AppleScript, given line by line, with its arguments.
+
+    The "--" before the arguments matters. Without it osascript reads a leading
+    argument that starts with "-" as one of its own options, and "-e..." as one more
+    line of script: a file named `-eproperty x : (do shell script "...") --.3mf`
+    ran its shell command when the launcher's alert said it couldn't be opened."""
+    cmd = ["osascript"]
+    for line in lines:
+        cmd += ["-e", line]
+    return cmd + ["--"] + [str(a) for a in args]
 
 
 # ---- one app per data folder -----------------------------------------------------------

@@ -17,7 +17,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from slicer_optimizer import bambu, optimize, paths
+from slicer_optimizer import slicing, optimize, paths
 from slicer_optimizer.project3mf import Project, ProjectError
 
 from .fixtures import make_project
@@ -47,7 +47,7 @@ class FakeBambu:
         (folder / "meta.json").write_text(json.dumps({"sha256": hashlib.sha256(data).hexdigest(), "plate": plate,
                                                       "version": version, "created": time.time(),
                                                       "samples": [sample] * max(1, repeats)}))
-        return bambu.load_result(folder, plate)
+        return slicing.load_result(folder, plate)
 
 
 class Base(unittest.TestCase):
@@ -59,7 +59,7 @@ class Base(unittest.TestCase):
         from slicer_optimizer import server
         self.server = importlib.reload(server)
         self.fake = FakeBambu(root / "cache")
-        self.patches = [mock.patch.object(self.server.bambu, "slice_bytes", self.fake),
+        self.patches = [mock.patch.object(self.server.slicing, "slice_bytes", self.fake),
                         mock.patch.object(self.server.layers, "load_or_build", lambda folder, plate: ANALYSIS)]
         for p in self.patches:
             p.start()
@@ -141,7 +141,7 @@ class VersionTest(Base):
         self.assertEqual(sorted(r["id"] for r in app.runs.current()), self.baseline_ids(app))
         self.assertEqual({r["status"] for r in app.runs.current()}, {"queued"})
         note = app.runs_view()["other_version"]
-        self.assertEqual((note["n"], note["versions"], note["installed"]), (1, [OLD], NEW))
+        self.assertEqual((note["n"], note["versions"], note["installed"]), (1, [f"Bambu Studio {OLD}"], f"Bambu Studio {NEW}"))
         self.assertEqual(note["estimate_s"], 2)  # the slice took 2 s then (the stub's analysis takes ~0)
         # its numbers are never compared with this version's
         hidden = app.runs.runs[trial["id"]]
@@ -228,6 +228,37 @@ class MetricsFromTheCache(Base):
         for r in app.runs.runs.values():
             self.assertEqual((r["status"], r["metrics"]["v"], r["folder"]), ("done", self.server.METRICS_VERSION, folders[r["id"]]))
             self.assertEqual(r["metrics"]["total_s"], 5017.0 if r["plate"] == 1 else 5018.0)
+
+    def test_metrics_say_which_presets_a_re_base_couldnt_load(self):
+        # from a fresh slice, and again when the metrics are recomputed from the run's own folder
+        missing = ["filament 2 Some PLA"]
+        fake = self.fake
+
+        def slice_bytes(data, plate, repeats=1, **kw):
+            res = fake(data, plate, repeats, **kw)
+            res.rebase_missing = list(missing)
+            return res
+
+        load_result = self.server.slicing.load_result
+
+        def own_slice(folder, plate):
+            res = load_result(folder, plate)
+            res.rebase_missing = list(missing)
+            return res
+
+        with mock.patch.object(self.server.slicing, "slice_bytes", slice_bytes):
+            app = self.hub.open(self.file)
+            self.work(app)
+        self.assertEqual({tuple(r["metrics"]["rebase_missing"]) for r in app.runs.runs.values()}, {tuple(missing)})
+        self.stale_metrics(app)
+        for r in app.runs.runs.values():
+            r["metrics"].pop("rebase_missing")
+        with mock.patch.object(self.server.slicing, "load_result", own_slice), \
+                mock.patch.object(self.server.slicing, "slice_bytes", side_effect=AssertionError("sliced")):
+            app.load()
+            self.work(app)
+        for r in app.runs.runs.values():
+            self.assertEqual((r["metrics"]["v"], r["metrics"]["rebase_missing"]), (self.server.METRICS_VERSION, missing))
 
     def test_a_slice_the_cache_lost_is_sliced_again(self):
         app = self.hub.open(self.file)

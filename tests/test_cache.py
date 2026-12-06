@@ -14,7 +14,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from slicer_optimizer import bambu, cli
+from slicer_optimizer import slicing, cli
 
 NOW, OLD = "02.08.02.61", "02.08.04.57"
 DAY = 86400
@@ -26,7 +26,7 @@ class CacheTest(unittest.TestCase):
         root = Path(self.tmp.name)
         self.slices = root / "cache" / "slices"
         self.slices.mkdir(parents=True)
-        self.patches = [mock.patch.object(bambu, "CACHE", root / "cache"),
+        self.patches = [mock.patch.object(slicing, "CACHE", root / "cache"),
                         mock.patch.dict(os.environ, {"BAMBU_STUDIO_VERSION": NOW})]
         for p in self.patches:
             p.start()
@@ -74,18 +74,18 @@ class CacheTest(unittest.TestCase):
 
     def test_what_prune_removes(self):
         from slicer_optimizer.server import referenced_slices
-        plan = bambu.prune_plan(bambu.cache_entries(), referenced_slices(), NOW, days=30)
+        plan = slicing.prune_plan(slicing.cache_entries(), referenced_slices(), NOW, days=30)
         got = {e["name"]: why for e, why in plan}
         self.assertEqual(got, {"a" * 24 + "-p1-" + OLD: f"Bambu Studio {OLD}", "b" * 24 + "-p1-" + OLD: f"Bambu Studio {OLD}",
                                "d" * 24 + "-p2-" + NOW: "no run uses it", "work-old": "left by a stopped slice"})
         # with no Bambu Studio to tell which version is current, versions are left alone
-        plan = bambu.prune_plan(bambu.cache_entries(), referenced_slices(), None, days=30)
+        plan = slicing.prune_plan(slicing.cache_entries(), referenced_slices(), None, days=30)
         self.assertEqual({e["name"] for e, _ in plan}, {"d" * 24 + "-p2-" + NOW, "work-old"})
 
     def test_report_per_version(self):
         code, out, _ = self.run_cli()
         self.assertEqual(code, 0)
-        rows = {line.split()[0]: line for line in out.splitlines()[2:] if line.strip().startswith("02.")}
+        rows = {v: line for line in out.splitlines()[2:] for v in (NOW, OLD) if f"Bambu Studio {v}" in line}
         self.assertIn("(installed)", rows[NOW])
         self.assertRegex(rows[NOW], r"3 .*1, 2 KB .*2, 1 KB")    # 3 slices: 1 used (2000 B), 2 not (1200 B)
         self.assertRegex(rows[OLD], r"2 .*1, 3 KB .*1, 1 KB")

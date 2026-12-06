@@ -1,20 +1,12 @@
 // The Optimize tab: say what should improve, the tool picks the settings, slices
 // them for real (each alone, then combinations of what helped) and recommends one.
-import { fmtTime, fmtDelta } from "./charts.js";
-import { escapeHtml as esc } from "./opener.js";
+import { baselineOf, compareWithCurrent, escapeHtml as esc, fmtTime, goalDelta, goalLabel, goalValue, COST_UNIT, latest, parseHM, pollEvery, qualityTable, roving, seg,
+  setRoving, term, withButton } from "./shared.js";
 
 const LEVELS = [["Off", 0], ["A little", 1], ["Some", 3], ["A lot", 6]];
 const BUDGETS = [["About 10 minutes", 600], ["About 30 minutes", 1800], ["About an hour", 3600], ["About 3 hours", 10800]];
 const ORDER = ["time_s", "grams", "stiffness", "quality", "cost", "near_cap_s"];
 const BEST = { time_s: "Fastest", grams: "Lightest", stiffness: "Strongest", quality: "Best quality", cost: "Cheapest", near_cap_s: "Most flow headroom" };
-// quality aspects, as quality.py measures them
-const ASPECTS = {
-  slopes: { label: "Steps on slopes", show: (a) => `${a.step_um.toFixed(0)} µm` },
-  walls: { label: "Outer walls", show: (a) => `${a.speed.toFixed(0)} mm/s` },
-  air: { label: "Over air (overhangs, bridges)", show: (a) => `${a.speed.toFixed(0)} mm/s` },
-  top: { label: "Top surface", show: (a) => `${a.speed.toFixed(0)} mm/s` + (a.solid_layers != null ? `, ${a.solid_layers} solid layers` : "") },
-};
-
 const ui = {
   goals: null, plate: null, list: [], selected: null, shown: null,
   weights: { time_s: 3, grams: 3, stiffness: 3, quality: 0, cost: 0, near_cap_s: 0 },
@@ -23,42 +15,19 @@ const ui = {
 };
 
 const $ = (id) => document.getElementById(id);
+// only the newest answer of each kind draws: never another plate's preview or results under this plate
+const previews = latest(), refreshes = latest();
 
-function value(goal, v) {
-  if (v == null) return "–";
-  if (goal === "time_s" || goal === "near_cap_s") return fmtTime(v);
-  if (goal === "grams") return `${v.toFixed(2)} g`;
-  if (goal === "stiffness" || goal === "quality") return `${v.toFixed(1)}%`;
-  if (goal === "cost") return v.toFixed(2);
-  return String(v);
-}
-
-function delta(goal, d) {
-  const better = ui.goals[goal]?.better || "lower";
-  const shown = { time_s: 0.5, near_cap_s: 0.5, grams: 0.005, cost: 0.005, stiffness: 0.05, quality: 0.05 }[goal] ?? 0.005;
-  if (d == null || Math.abs(d) < shown) return { text: "same", cls: "" };  // below what's displayed
-  const good = better === "higher" ? d > 0 : d < 0;
-  const sign = d < 0 ? "−" : "+";
-  const text = goal === "time_s" || goal === "near_cap_s" ? fmtDelta(d)
-    : goal === "grams" ? `${sign}${Math.abs(d).toFixed(2)} g`
-    : goal === "stiffness" || goal === "quality" ? `${sign}${Math.abs(d).toFixed(1)} pt` : `${sign}${Math.abs(d).toFixed(2)}`;
-  return { text, cls: good ? "good" : "bad" };
-}
+// a goal's value as a chip or a list writes it: the cost says it is one
+const value = (goal, v) => (goal === "cost" && v != null ? `cost ${goalValue(goal, v)}` : goalValue(goal, v));
+const delta = (goal, d) => goalDelta(goal, d, ui.goals[goal]?.better || "lower");
 
 function pct(d, base) {
   if (d == null || !base) return "";
   return ` (${d < 0 ? "−" : "+"}${Math.abs((100 * d) / base).toFixed(0)}%)`;
 }
 
-function parseHM(text) {
-  const m = String(text).trim().match(/^(\d+)\s*h\s*(\d+)?\s*m?$|^(\d+):(\d{1,2})$|^(\d+)\s*m(in)?$/i);
-  if (!m) return null;
-  if (m[1] != null) return (+m[1]) * 3600 + (+(m[2] || 0)) * 60;
-  if (m[3] != null) return (+m[3]) * 3600 + (+m[4]) * 60;
-  return (+m[5]) * 60;
-}
-
-const baseline = (app) => app.state.runs.find((r) => r.plate === app.state.plate && r.kind === "baseline");
+const baseline = (app) => baselineOf(app);
 const activeWeights = () => Object.fromEntries(Object.entries(ui.weights).filter(([, w]) => w > 0));
 
 function limitsBody() {
@@ -73,6 +42,9 @@ function limitsBody() {
 // ---- layout -------------------------------------------------------------------------------
 
 function start(app) {
+  // Bambu Studio projects only for now: these tabs try the single-color settings, and how Snapmaker Orca
+  // stores their two-value (standard / high flow) lists per object isn't verified. Colors covers U1 projects.
+  if (app.state.project.slicer && app.state.project.slicer.id !== "bambu") return;
   const section = app.registerTab("optimize", "Optimize", () => render(app), { first: true });
   section.innerHTML = `
     <div class="opt">
@@ -89,7 +61,7 @@ function start(app) {
           <label class="field inline"><span>Finish within</span><input type="text" id="opt-maxtime" class="num" placeholder="2h30m"></label>
           <label class="field inline"><span>No heavier than</span><input type="text" id="opt-maxgrams" class="num" inputmode="decimal" placeholder="g"> g</label>
         </div>
-        <details class="opt-allowed" id="opt-allowed-box">
+        <details class="opt-allowed">
           <summary id="opt-allowed-sum">Settings it may change</summary>
           <div id="opt-allowed"></div>
         </details>
@@ -113,7 +85,8 @@ function start(app) {
   $("opt-maxtime").oninput = (e) => { ui.limits.max_time = e.target.value; onPriorities(app); };
   $("opt-maxgrams").oninput = (e) => { ui.limits.max_grams = e.target.value; onPriorities(app); };
   $("opt-form").addEventListener("submit", (e) => { e.preventDefault(); create(app); });
-  setInterval(() => { if (app.state.tab === "optimize") refresh(app); }, 2000);
+  roving($("opt-goals"), "[role=radio]", { vertical: true, onMove: (b) => b.click() });
+  pollEvery(2000, () => app.state.tab === "optimize", () => refresh(app));
 }
 
 async function render(app) {
@@ -124,9 +97,15 @@ async function render(app) {
   if (ui.plate !== app.state.plate) {
     ui.plate = app.state.plate;
     ui.selected = null;
+    ui.shown = null;
+    ui.list = [];
     ui.allowed = null;
     ui.preview = null;
+    ui.resultSig = null;
+    ui.historySig = null;
     $("opt-result").innerHTML = "";
+    $("opt-history").innerHTML = "";
+    $("opt-plan").textContent = "";
   }
   $("opt-strength-on").checked = ui.limits.strength_on;
   $("opt-strength").value = ui.limits.strength_pct;
@@ -137,22 +116,35 @@ async function render(app) {
   await refresh(app);
 }
 
+// The goals and their importance. Built again only when what they say changes (the plate's
+// current numbers); choosing a level updates the buttons in place, so keyboard focus stays on
+// the one just pressed.
 function renderGoals(app) {
   const base = baseline(app);
   const bg = base && base.goals;
+  const sig = JSON.stringify([app.state.plate, bg, ui.weights]);
+  if (sig === ui.goalsSig) return;
+  ui.goalsSig = sig;
   $("opt-goals").innerHTML = ORDER.filter((g) => ui.goals[g]).map((g) => {
     const meta = ui.goals[g];
     const unavailable = bg && bg[g] == null;
-    const proxy = meta.source === "proxy" ? `<span class="tag" title="${esc(meta.explain || "")}">proxy</span>` : "";
-    const now = !bg ? "" : g === "quality" ? "100% is as good as now" : `now ${value(g, bg[g])}`;
-    const seg = LEVELS.map(([l, w]) => `<button type="button" role="radio" aria-checked="${ui.weights[g] === w}" data-goal="${g}" data-w="${w}" ${unavailable ? "disabled" : ""}>${l}</button>`).join("");
-    return `<div class="opt-goal" title="${esc(meta.explain || "")}">
-      <div class="opt-goal-name"><strong>${esc(meta.want)}</strong> ${proxy}<span class="muted small">${unavailable ? "can't be measured on this part" : esc(now)}</span></div>
-      <div class="seg" role="radiogroup" aria-label="${esc(meta.want)}">${seg}</div></div>`;
+    const proxy = meta.source === "proxy" ? `<span class="tag">proxy</span>` : "";
+    const now = !bg ? "" : g === "quality" ? "100% is as good as now" : `now ${goalValue(g, bg[g])}${g === "cost" ? `, ${COST_UNIT}` : ""}`;
+    const levels = LEVELS.map(([l, w]) => `<button type="button" role="radio" aria-checked="${ui.weights[g] === w}" data-goal="${esc(g)}" data-w="${w}" ${unavailable ? "disabled" : ""}>${l}</button>`).join("");
+    return `<div class="opt-goal">
+      <div class="opt-goal-name"><strong>${term(meta.want, meta.explain)}</strong> ${proxy}<span class="muted small">${unavailable ? "can't be measured on this part" : esc(now)}</span></div>
+      <div class="seg" role="radiogroup" aria-label="${esc(meta.want)}">${levels}</div></div>`;
   }).join("");
+  // each group is one tab stop; the arrow keys move through its levels and choose
+  for (const group of $("opt-goals").querySelectorAll("[role=radiogroup]")) {
+    const radios = [...group.querySelectorAll("[role=radio]")];
+    setRoving(radios, radios.find((r) => r.getAttribute("aria-checked") === "true"));
+  }
   for (const b of $("opt-goals").querySelectorAll("button[data-goal]")) b.onclick = () => {
     ui.weights[b.dataset.goal] = +b.dataset.w;
-    renderGoals(app);
+    for (const other of b.parentElement.querySelectorAll("button[data-goal]")) other.setAttribute("aria-checked", String(other === b));
+    setRoving(b.parentElement.querySelectorAll("button[data-goal]"), b);
+    ui.goalsSig = JSON.stringify([app.state.plate, bg, ui.weights]);  // what the buttons now show
     onPriorities(app);
   };
 }
@@ -178,15 +170,20 @@ function syncDefaults() {
 
 async function preview(app) {
   syncDefaults();
-  const q = new URLSearchParams({ plate: app.state.plate, weights: JSON.stringify(activeWeights()), budget_s: ui.budget_s,
+  const token = previews.next();
+  const plate = app.state.plate;
+  const q = new URLSearchParams({ plate, weights: JSON.stringify(activeWeights()), budget_s: ui.budget_s,
     limits: JSON.stringify(limitsBody()) });
   if (ui.allowed) q.set("allowed", JSON.stringify([...ui.allowed]));
+  let answer;
   try {
-    ui.preview = await app.api(`optimize/preview?${q}`);
+    answer = await app.api(`optimize/preview?${q}`);
   } catch (e) {
-    $("opt-plan").textContent = e.message;
+    if (previews.current(token) && plate === app.state.plate) $("opt-plan").textContent = e.message;
     return;
   }
+  if (!previews.current(token) || plate !== app.state.plate) return;  // a late answer: other priorities, or another plate
+  ui.preview = answer;
   const p = ui.preview;
   if (!ui.allowed) {
     ui.allowed = new Set(p.catalog.filter((k) => !k.off_by_default).map((k) => k.key));
@@ -210,9 +207,9 @@ function renderAllowed(app) {
   $("opt-allowed").innerHTML = p.catalog.map((k) => {
     const why = skipped[k.key];
     const inapplicable = why && ui.allowed.has(k.key) && !tried.has(k.key);
-    return `<label class="check opt-knob ${inapplicable ? "muted" : ""}" title="${esc(k.explain || "")}">
-      <input type="checkbox" data-key="${k.key}" ${ui.allowed.has(k.key) ? "checked" : ""}>
-      <span>${esc(k.label)}${k.scope === "print-wide" ? " (print-wide)" : ""}
+    return `<label class="check opt-knob ${inapplicable ? "muted" : ""}">
+      <input type="checkbox" data-key="${esc(k.key)}" ${ui.allowed.has(k.key) ? "checked" : ""}>
+      <span>${term(k.label, k.explain)}${k.scope === "print-wide" ? " (print-wide)" : ""}
       <span class="muted small">now ${esc(k.current ?? "varies")}${inapplicable ? `; ${esc(why)}` : ""}${!ui.allowed.has(k.key) && k.off_by_default ? `; ${esc(k.off_by_default)}` : ""}</span></span></label>`;
   }).join("");
   for (const cb of $("opt-allowed").querySelectorAll("input[type=checkbox]")) cb.onchange = () => {
@@ -228,6 +225,7 @@ async function create(app) {
   $("opt-error").textContent = "";
   if (!Object.keys(activeWeights()).length) { $("opt-error").textContent = "Choose at least one goal."; return; }
   if (ui.limits.max_time && parseHM(ui.limits.max_time) == null) { $("opt-error").textContent = "Write the time limit like 2h30m."; return; }
+  if (!ui.allowed) { $("opt-error").textContent = "Still working out which settings apply to this plate. Try again in a moment."; return; }
   $("opt-go").disabled = true;
   try {
     const o = await app.api("optimize", { method: "POST", body: {
@@ -262,10 +260,21 @@ const normWeights = () => Object.fromEntries(Object.keys(ui.goals).map((g) => [g
 async function rerank(app) {
   if (!ui.shown) return;
   const before = ui.shown.pick && ui.shown.pick.run_id;
-  ui.shown = await app.api(`optimize/${ui.shown.id}/priorities`, { method: "POST", body: { weights: ui.weights, limits: limitsBody() } });
+  const id = ui.shown.id;
+  let ranked;
+  try {
+    ranked = await app.api(`optimize/${seg(id)}/priorities`, { method: "POST", body: { weights: ui.weights, limits: limitsBody() } });
+  } catch (e) {
+    $("opt-error").textContent = `The results couldn't be re-ranked: ${e.message}`;
+    return;
+  }
+  if (!ui.shown || ui.shown.id !== id) return;  // another optimization is on screen by now
+  refreshes.next();  // a list asked for before this is older than what this returned
+  $("opt-error").textContent = "";
+  ui.shown = ranked;
   ui.altPick = null;
   const after = ui.shown.pick && ui.shown.pick.run_id;
-  const n = ui.shown.points.length;
+  const n = (ui.shown.points || []).length;
   ui.rerankNote = !after ? "" : after === before
     ? `Same recommendation: of the ${n} results already sliced, it's still the closest to these priorities.`
     : `Recommendation updated for these priorities, from the ${n} results already sliced.`;
@@ -293,12 +302,15 @@ function loadForm(app, o) {
 }
 
 async function refresh(app) {
+  const token = refreshes.next();
+  const plate = app.state.plate;
   let data;
   try {
-    data = await app.api(`optimize?plate=${app.state.plate}`);
+    data = await app.api(`optimize?plate=${seg(plate)}`);
   } catch (e) {
     return;
   }
+  if (!refreshes.current(token) || plate !== app.state.plate) return;  // a late answer for another plate
   ui.list = data.optimizations;
   if (!ui.selected || !ui.list.find((o) => o.id === ui.selected)) ui.selected = ui.list[0]?.id || null;
   ui.shown = ui.list.find((o) => o.id === ui.selected) || null;
@@ -313,12 +325,16 @@ async function refresh(app) {
 
 function renderHistory(app) {
   const box = $("opt-history");
+  // redrawn only when what it lists changes: a poll must not take keyboard focus off its buttons
+  const sig = JSON.stringify([ui.selected, ui.list.map((o) => [o.id, o.weights, o.created, o.status, o.counts && o.counts.done])]);
+  if (sig === ui.historySig) return;
+  ui.historySig = sig;
   if (ui.list.length < 2) { box.innerHTML = ""; return; }
   box.innerHTML = `<h3>Earlier on this plate</h3><ol class="d-searches">` + ui.list.map((o) => {
     const goals = ORDER.filter((g) => o.weights[g] > 0).map((g) => ui.goals[g].want.toLowerCase()).join(", ");
     const when = new Date(o.created * 1000).toLocaleString(undefined, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
-    return `<li class="d-search ${o.id === ui.selected ? "on" : ""}"><button type="button" class="link" data-id="${o.id}">${esc(goals || "no goals")}</button>
-      <div class="muted small">${when}, ${o.status === "done" ? `${o.counts.done} slices` : esc(o.status)}</div></li>`;
+    return `<li class="d-search ${o.id === ui.selected ? "on" : ""}"><button type="button" class="link" data-id="${esc(o.id)}">${esc(goals || "no goals")}</button>
+      <div class="muted small">${esc(when)}, ${o.status === "done" ? `${Number(o.counts.done) || 0} slices` : esc(o.status)}</div></li>`;
   }).join("") + `</ol>`;
   for (const b of box.querySelectorAll("button[data-id]")) b.onclick = () => { ui.selected = b.dataset.id; refresh(app); };
 }
@@ -336,7 +352,7 @@ function renderResult(app) {
   let html = progress(o);
   if (o.error) html += `<p class="error">${esc(o.error)}</p>`;
   if (ui.rerankNote) html += `<p class="opt-rerank-note" role="status">${esc(ui.rerankNote)}</p>`;
-  if (o.pick) html += recommendation(o, o.pick, chosen);
+  if (o.pick) html += recommendation(o, chosen);
   else if (o.status === "done" && o.counts.done) html += `<p>No sliced candidate meets your limits. Loosen a limit and re-rank, or start again with more settings.</p>`;
   html += alternatives(o, chosen);
   html += effectsTable(o, chosen);
@@ -349,16 +365,19 @@ function renderResult(app) {
   for (const b of box.querySelectorAll("[data-alt]")) b.onclick = () => { ui.altPick = b.dataset.alt || null; renderResult(app); };
   const shownRun = currentPick(o);
   const cmp = box.querySelector("#opt-compare"), save = box.querySelector("#opt-save");
-  if (cmp && shownRun) cmp.onclick = () => compare(app, shownRun.run_id);
-  if (save && shownRun) save.onclick = async () => {
+  if (cmp && shownRun) cmp.onclick = () => withButton(cmp, () => compareWithCurrent(app, shownRun.run_id));
+  if (save && shownRun) save.onclick = () => withButton(save, async () => {
     await app.poll();
     const run = app.state.runs.find((r) => r.id === shownRun.run_id) || { id: shownRun.run_id, label: shownRun.label };
     await app.saveRun(run);
-  };
-  for (const b of box.querySelectorAll("[data-act]")) b.onclick = async () => {
-    await app.api(`optimize/${o.id}/${b.dataset.act}`, { method: b.dataset.act === "delete" ? "DELETE" : "POST" });
-    if (b.dataset.act === "delete") ui.selected = null;
-    refresh(app);
+  });
+  for (const b of box.querySelectorAll("[data-act]")) b.onclick = () => {
+    if (b.dataset.act === "delete" && !window.confirm("Delete this optimization? Its slices stay in the cache, so running it again is quick.")) return;
+    return withButton(b, async () => {
+    await app.api(`optimize/${seg(o.id)}/${seg(b.dataset.act)}`, { method: b.dataset.act === "delete" ? "DELETE" : "POST" });
+      if (b.dataset.act === "delete") ui.selected = null;
+      await refresh(app);
+    });
   };
   onPriorities(app);
 }
@@ -366,7 +385,7 @@ function renderResult(app) {
 function emptyState(app) {
   const base = baseline(app);
   const plate = app.state.project.plates.find((p) => p.index === app.state.plate);
-  const pic = plate && plate.thumbnail ? `<img alt="" src="/api/p/${location.pathname.split("/")[2]}/thumbnail/${plate.index}">` : "";
+  const pic = plate && plate.thumbnail ? `<img alt="" src="${esc(app.thumbnailUrl(plate.index))}">` : "";
   return `<div class="opt-empty">
     <div class="proj-plate opt-plate">${pic}</div>
     <div>
@@ -393,9 +412,9 @@ function progress(o) {
     let detail = "";
     if (st) {
       const left = st.counts.queued + st.counts.active;
-      detail = `${st.counts.done} of ${st.total} sliced` + (left && o.status !== "stopped" ? `, about ${st.eta_s ? fmtTime(st.eta_s) : "a moment"} to go` : "") +
-        (st.counts.error ? `, ${st.counts.error} failed` : "") +
-        (st.counts.other_version ? `, ${st.counts.other_version} measured with another Bambu Studio version (left out)` : "");
+      detail = `${Number(st.counts.done) || 0} of ${Number(st.total) || 0} sliced` + (left && o.status !== "stopped" ? `, about ${st.eta_s ? fmtTime(st.eta_s) : "a moment"} to go` : "") +
+        (st.counts.error ? `, ${Number(st.counts.error)} failed` : "") +
+        (st.counts.other_version ? `, ${Number(st.counts.other_version)} measured with another Bambu Studio version (left out)` : "");
     } else if (name === "combine" && o.stage === "done") detail = o.combine_knobs && o.combine_knobs.length ? "" : "not needed: fewer than two settings helped, or no budget left";
     else if (o.stage === "baseline" && i === 0) detail = "waiting for the current settings to be sliced";
     const w = st ? Math.round((100 * st.counts.done) / Math.max(1, st.total)) : state === "done" ? 100 : 0;
@@ -417,15 +436,15 @@ function currentPick(o) {
   return o.pick;
 }
 
-function recommendation(o, _pick, chosen) {
+function recommendation(o, chosen) {
   const p = currentPick(o);
   const isPick = !ui.altPick;
   const goals = [...new Set([...chosen, "time_s", "grams", "quality"])].filter((g) => p.goals[g] != null);
   const rows = goals.map((g) => {
     const d = p.deltas[g];
     const dd = delta(g, d);
-    return `<div class="opt-stat"><div class="label">${esc(ui.goals[g].label)}</div>
-      <div class="value"><span class="muted">${value(g, o.base_goals[g])}</span> → ${value(g, p.goals[g])}</div>
+    return `<div class="opt-stat"><div class="label">${esc(goalLabel(g, ui.goals[g]))}</div>
+      <div class="value"><span class="muted">${goalValue(g, o.base_goals[g])}</span> → ${goalValue(g, p.goals[g])}</div>
       <div class="delta ${dd.cls}">${dd.text}${dd.text !== "same" && g !== "stiffness" && g !== "quality" ? pct(d, o.base_goals[g]) : ""}</div></div>`;
   }).join("");
   const changes = p.changes.length ? `<ul class="opt-changes">` + p.changes.map((c) => {
@@ -436,32 +455,16 @@ function recommendation(o, _pick, chosen) {
   }).join("") + `</ul>` : `<p>Your current settings are already the best match among what was sliced.</p>`;
   const altGoal = isPick ? null : Object.keys(o.best_for).find((g) => o.best_for[g] && o.best_for[g].run_id === p.run_id);
   return `<section class="opt-card">
-    <h2>${isPick ? (o.status === "done" ? "Recommended" : "Best so far") : esc(BEST[altGoal] || "Alternative")} for plate ${o.plate}</h2>
+    <h2>${isPick ? (o.status === "done" ? "Recommended" : "Best so far") : esc(BEST[altGoal] || "Alternative")} for plate ${esc(o.plate)}</h2>
     <div class="opt-stats">${rows}</div>
-    ${qualityTable(p.quality)}
+    ${qualityTable(p.quality, { first: { key: "now", title: "Now" }, second: { key: "then", title: "These settings" }, score: "vs now", open: ui.qualityOpen !== false,
+      note: "Slower and finer is assumed to look better: steps on slopes are layer height times the slope; speeds are what the printer reaches after acceleration. Over air, each overhang class is compared with itself. A top surface also scores lower with fewer solid layers than now." })}
     ${changes}
     ${p.changes.length ? `<div class="d-actions">
       <button type="button" class="primary" id="opt-compare">Compare with current, layer by layer</button>
       <button type="button" class="ghost" id="opt-save">Save as .3mf</button></div>` : ""}
     <p class="muted small">Measured by slicing. Strength and quality are proxies worked out from the toolpaths, not measurements of a print: print a test piece first.</p>
   </section>`;
-}
-
-// What the quality figure is made of: each aspect now and with these settings.
-function qualityTable(q) {
-  if (!q || !q.aspects) return "";
-  const rows = Object.entries(q.aspects).filter(([k]) => ASPECTS[k]).sort((a, b) => b[1].weight - a[1].weight).map(([k, a]) => {
-    const meta = ASPECTS[k];
-    const now = meta.show(a.now), then = meta.show(a.then);
-    const d = a.score - 100;
-    const cls = Math.abs(d) < 0.5 ? "" : d > 0 ? "good" : "bad";
-    return `<tr><td>${esc(meta.label)}</td><td class="num">${(100 * a.weight).toFixed(0)}%</td><td>${esc(now)}</td>
-      <td>${now === then ? '<span class="muted">same</span>' : esc(then)}</td>
-      <td class="num ${cls}">${Math.abs(d) < 0.5 ? "same" : `${a.score.toFixed(0)}%`}</td></tr>`;
-  }).join("");
-  return `<details class="opt-quality" ${ui.qualityOpen === false ? "" : "open"}><summary class="small">Quality aspects</summary>
-    <table class="table opt-qtable"><tr><th>Aspect</th><th class="num" title="Share of the measured surface: how much the aspect counts">Counts</th><th>Now</th><th>These settings</th><th class="num">vs now</th></tr>${rows}</table>
-    <p class="muted small">Slower and finer is assumed to look better: steps on slopes are layer height times the slope; speeds are what the printer reaches after acceleration. Over air, each overhang class is compared with itself. A top surface also scores lower with fewer solid layers than now.</p></details>`;
 }
 
 function alternatives(o, chosen) {
@@ -480,10 +483,10 @@ function alternatives(o, chosen) {
   const chip = (label, b, id) => {
     const on = ui.altPick === id;
     const stats = shown.filter((g) => b.goals[g] != null).map((g) => value(g, b.goals[g])).join(", ");
-    return `<button type="button" class="opt-alt ${on ? "on" : ""}" data-alt="${id}"><strong>${label}</strong><span class="small">${stats}</span></button>`;
+    return `<button type="button" class="opt-alt ${on ? "on" : ""}" data-alt="${esc(id)}"><strong>${esc(label)}</strong><span class="small">${stats}</span></button>`;
   };
   return `<div class="opt-alts"><span class="muted small">Other good points</span>` +
-    `<button type="button" class="opt-alt ${!ui.altPick ? "on" : ""}" data-alt=""><strong>${["Recommended", ...pickLabels].join(" · ")}</strong><span class="small">${shown.filter((g) => o.pick.goals[g] != null).map((g) => value(g, o.pick.goals[g])).join(", ")}</span></button>` +
+    `<button type="button" class="opt-alt ${!ui.altPick ? "on" : ""}" data-alt=""><strong>${esc(["Recommended", ...pickLabels].join(" · "))}</strong><span class="small">${shown.filter((g) => o.pick.goals[g] != null).map((g) => value(g, o.pick.goals[g])).join(", ")}</span></button>` +
     [...chips.values()].map(({ b, labels }) => chip(labels.join(" · "), b, b.run_id)).join("") + `</div>`;
 }
 
@@ -492,14 +495,14 @@ function effectsTable(o, chosen) {
   if (!rows.length) return "";
   const limited = o.limits && o.limits.quality_pct != null ? ["quality"] : [];
   const goals = [...new Set(["time_s", ...chosen, ...limited])].filter((g) => o.base_goals[g] != null);
-  const head = `<tr><th>Setting</th><th>Value</th>${goals.map((g) => `<th>${esc(ui.goals[g].label.replace(/ \(.*\)$/, ""))}</th>`).join("")}</tr>`;
+  const head = `<tr><th>Setting</th><th>Value</th>${goals.map((g) => `<th>${esc(g === "cost" ? goalLabel(g, ui.goals[g]) : goalLabel(g, ui.goals[g]).replace(/ \(.*\)$/, ""))}</th>`).join("")}</tr>`;
   const body = rows.map((e) => e.values.filter((v) => v.measured).map((v, i, arr) => {
     const cells = goals.map((g) => {
       const dd = delta(g, v.deltas[g]);
       const small = Math.abs(v.deltas[g] || 0) <= (o.tolerance[g] || 0) && dd.text !== "same";
       return `<td class="${small ? "muted" : dd.cls}">${small ? `${dd.text} (too small)` : dd.text}</td>`;
     }).join("");
-    return `<tr class="${e.matters ? "" : "muted"}">${i === 0 ? `<td class="opt-k" rowspan="${arr.length}" title="${esc(e.explain || "")}">${esc(e.label)}<div class="muted small">now ${esc(e.current ?? "?")}</div></td>` : ""}<td class="opt-v">${esc(v.value)}</td>${cells}</tr>`;
+    return `<tr class="${e.matters ? "" : "muted"}">${i === 0 ? `<td class="opt-k" rowspan="${arr.length}">${term(e.label, e.explain)}<div class="muted small">now ${esc(e.current ?? "?")}</div></td>` : ""}<td class="opt-v">${esc(v.value)}</td>${cells}</tr>`;
   }).join("")).join("");
   return `<h3>What each setting did on its own</h3>
     <p class="muted small">Change against the current settings on this plate. Changes smaller than the slicer's repeat noise or 0.2% of the current value (${fmtTime(o.tolerance.time_s || 0)} of print time here) count as no change; greyed settings didn't help any goal you chose.</p>
@@ -510,16 +513,6 @@ function notTried(o) {
   if (!o.skipped || !o.skipped.length) return "";
   return `<details class="opt-skipped" ${ui.skippedOpen ? "open" : ""}><summary class="muted small">Not tried (${o.skipped.length})</summary><ul class="small">` +
     o.skipped.map((s) => `<li>${esc(s.label)}: <span class="muted">${esc(s.why)}</span></li>`).join("") + `</ul></details>`;
-}
-
-async function compare(app, runId) {
-  await app.api(`runs/${runId}/pin`, { method: "POST", body: { pinned: true } });
-  await app.poll();
-  const base = baseline(app);
-  app.state.A = base ? base.id : app.state.A;
-  app.state.B = runId;
-  app.renderRuns();
-  app.switchTab("layers");
 }
 
 if (window.slicerApp) start(window.slicerApp);

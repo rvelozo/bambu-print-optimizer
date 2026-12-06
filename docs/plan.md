@@ -129,7 +129,7 @@ before they can be exported.
     copied with its content, date and compression intact.
   - `presets.py` (P1): Bambu's system presets from the app bundle, to classify
     keys and know system defaults.
-  - `bambu.py` (P1): CLI runner, one slice at a time (each run is multithreaded),
+  - `slicing.py` (P1, `bambu.py` before 2.0): CLI runner, one slice at a time (each run is multithreaded),
     cache keyed by the project's exact bytes + plate + Studio version.
   - `rules.py` (P1): project rules (supports off, …) from a JSON file next to
     the project.

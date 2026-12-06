@@ -1,9 +1,11 @@
-"""`slicer-opt open` and an app that started before its code changed.
+"""`slicer-opt open`: an app that started before its code changed, an app of another
+copy of the tool, problems reported without a terminal, and an app that is killed.
 
-Each test starts a real app in another process, from a copy of the package with
-one comment added (older code, so another fingerprint), on a free port with its
-own data, cache and log folders. A shell script that sleeps stands in for Bambu
-Studio where a slice has to be running.
+The tests of a running app start a real one in another process, on a free port
+with its own data, cache, log and temporary folders. A shell script that sleeps
+stands in for Bambu Studio where a slice has to be running. No alert is ever
+shown: the alert's command is looked at, and run only with a script that returns
+its arguments.
 """
 
 import contextlib
@@ -12,17 +14,19 @@ import io
 import json
 import os
 import shutil
+import signal
 import socket
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+import urllib.error
 import urllib.request
 from pathlib import Path
 from unittest import mock
 
-from slicer_optimizer import launcher
+from slicer_optimizer import launcher, paths
 
 from .fixtures import make_project
 
@@ -36,6 +40,10 @@ def free_port() -> int:
 
 
 class StaleApp(unittest.TestCase):
+    """The app runs from a copy of the package with one comment added: older code, so another
+    fingerprint. The launcher is told that copy is its own (launcher.PACKAGE), as when the code
+    of one checkout changed after its app started."""
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         root = Path(self.tmp.name)
@@ -43,6 +51,8 @@ class StaleApp(unittest.TestCase):
         shutil.copytree(PACKAGE, old, ignore=shutil.ignore_patterns("__pycache__"))
         with open(old / "fmt.py", "a") as f:
             f.write("\n# the code as it was before an update\n")
+        self.same_copy = mock.patch.object(launcher, "PACKAGE", old)
+        self.same_copy.start()
         fake = root / "fake-bambu"
         fake.write_text("#!/bin/sh\nexec sleep 60\n")
         fake.chmod(0o755)
@@ -74,6 +84,7 @@ class StaleApp(unittest.TestCase):
         if self.old.poll() is None:
             self.old.kill()
         self.old.wait()
+        self.same_copy.stop()
         self.patch_log.stop()
         self.patch_env.stop()
         importlib.reload(self.server)
@@ -112,6 +123,157 @@ class StaleApp(unittest.TestCase):
             self.assertTrue(json.loads(r.read())["stale"])
         # an app from before /api/health had "busy": the projects list counts what's waiting
         self.assertEqual(launcher._busy(self.base, {}), 2)
+
+    def test_an_app_of_another_copy_is_used_as_it_is(self):
+        # "Other code" isn't "older code" when the app runs another copy of the tool (a checkout and
+        # an installed command): each copy's `open` replaced the other's idle app, the older
+        # copy's too. Three runs of `open` from two copies gave three different apps on one port.
+        self.same_copy.stop()  # the launcher is the tests' own package again; the app runs the copy
+        try:
+            before = launcher.health(self.base)
+            self.assertEqual(before["package"], str((Path(self.tmp.name) / "old" / "slicer_optimizer").resolve()))
+            self.assertNotEqual(before["code"], self.server.code_fingerprint())
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(launcher.ensure_running(self.port), self.base)
+            self.assertEqual(launcher.health(self.base)["pid"], before["pid"])  # the same app, still running
+            self.assertIsNone(self.old.poll())
+            self.assertIn("is another copy of this tool", err.getvalue())
+            self.assertIn("using it as it is", err.getvalue())
+        finally:
+            self.same_copy.start()
+
+    def test_an_app_that_doesnt_say_where_its_code_is_counts_as_this_copy(self):
+        # apps from before /api/health had "package": restarted as before when their code is older
+        self.assertIsNone(launcher.other_copy({"code": "0" * 16}))
+        self.assertIsNone(launcher.other_copy({"package": str(Path(self.tmp.name) / "moved away")}))  # its folder is gone
+        self.assertIsNone(launcher.other_copy({"package": str(launcher.PACKAGE)}))
+        self.assertEqual(launcher.other_copy({"package": str(PACKAGE)}), str(PACKAGE))
+
+
+class Problems(unittest.TestCase):
+    """What the macOS launcher shows when a file can't be opened. It has no terminal."""
+
+    def alert_command(self, message):
+        with mock.patch.object(launcher.paths, "MAC", True), mock.patch.object(launcher.subprocess, "run") as run:
+            launcher.alert(message)
+        return run.call_args.args[0]
+
+    def test_the_alert_takes_the_message_as_text(self):
+        # The message starts with the file's name. A file named `-eproperty x : (do shell script
+        # "...") --.3mf` that couldn't be opened ran its shell command: osascript read the name as
+        # one more line of script. Names starting with any other "-" got no alert at all.
+        name = '-eproperty x : (do shell script "echo ran") --.3mf'
+        cmd = self.alert_command(f"{name}: {name} is not a .3mf (zip) file")
+        self.assertEqual(cmd[0], "osascript")
+        self.assertEqual(cmd[-2:], ["--", f"{name}: {name} is not a .3mf (zip) file"])  # after "--": never an option
+        self.assertEqual(cmd[1:-2], [x for line in launcher.ALERT for x in ("-e", line)])
+        self.assertIn("display alert", " ".join(launcher.ALERT))
+
+    @unittest.skipUnless(paths.MAC and shutil.which("osascript"), "needs macOS")
+    def test_osascript_hands_such_a_name_to_the_script(self):
+        # the alert's own command, with a script in its place that returns the message instead of showing it
+        marker = Path(tempfile.mkdtemp()) / "ran"
+        self.addCleanup(shutil.rmtree, marker.parent, True)
+        for name in (f'-eproperty x : (do shell script "touch {marker}") --.3mf', "-draft.3mf"):
+            cmd = self.alert_command(f"{name}: not a .3mf (zip) file")
+            echo = ["on run argv", "return item 1 of argv", "end run"]
+            cmd = ["osascript"] + [x for line in echo for x in ("-e", line)] + cmd[cmd.index("--"):]
+            out = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+            self.assertEqual((out.returncode, out.stdout.strip()), (0, f"{name}: not a .3mf (zip) file"), out.stderr)
+        self.assertFalse(marker.exists())
+
+    def test_a_file_that_cant_be_opened_is_reported_by_name(self):
+        def refused(url, payload=None, timeout=30):
+            raise urllib.error.HTTPError(url, 400, "Bad Request", {}, io.BytesIO(b'{"error": "x.3mf is not a .3mf (zip) file"}'))
+
+        with mock.patch.object(launcher, "ensure_running", return_value="http://127.0.0.1:1"), \
+                mock.patch.object(launcher, "_request", refused):
+            with self.assertRaisesRegex(launcher.LaunchError, r"^-draft\.3mf: x\.3mf is not a \.3mf \(zip\) file$"):
+                launcher.open_projects(["/somewhere/-draft.3mf"], browser=False)
+
+    def test_an_app_that_stops_answering_is_a_problem_not_a_traceback(self):
+        # only HTTP errors were caught: a timeout or a dropped connection ended `open` with a
+        # traceback, which the launcher app sends to /dev/null
+        for error in (urllib.error.URLError("timed out"), ConnectionResetError(54, "Connection reset by peer"), TimeoutError()):
+            def unreachable(url, payload=None, timeout=30, error=error):
+                raise error
+
+            with mock.patch.object(launcher, "ensure_running", return_value="http://127.0.0.1:1"), \
+                    mock.patch.object(launcher, "_request", unreachable):
+                with self.assertRaisesRegex(launcher.LaunchError, "part.3mf: the app didn't answer"):
+                    launcher.open_projects(["/somewhere/part.3mf"], browser=False)
+
+    def test_something_else_on_the_port(self):
+        for answer in ([], "ok", {"app": "another"}):
+            with mock.patch.object(launcher, "_request", return_value=answer):
+                with self.assertRaisesRegex(launcher.LaunchError, "another program is using"):
+                    launcher.running("http://127.0.0.1:1")
+
+
+class Killed(unittest.TestCase):
+    """`kill`, or Quit in Activity Monitor: the app gets SIGTERM and nothing else does."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        (root / "tmp").mkdir()
+        self.pidfile = root / "slicer.pid"
+        fake = root / "fake-bambu"
+        fake.write_text(f'#!/bin/sh\necho $$ > "{self.pidfile}"\nexec sleep 60\n')
+        fake.chmod(0o755)
+        # TMPDIR: its own "one slice at a time" lock, so a real slice elsewhere on this machine can't hold it up
+        self.env = {**os.environ, "SLICER_OPT_DATA": str(root / "data"), "SLICER_OPT_CACHE": str(root / "cache"),
+                    "SLICER_OPT_LOG": str(root / "app.log"), "BAMBU_STUDIO_CLI": str(fake),
+                    "BAMBU_STUDIO_VERSION": "01.00.00.01", "TMPDIR": str(root / "tmp"),
+                    "PYTHONPATH": str(PACKAGE.parent), "PYTHONUNBUFFERED": "1"}
+        self.port = free_port()
+        self.base = f"http://127.0.0.1:{self.port}"
+        self.project = make_project(root / "part.3mf")
+        self.out = open(root / "serve.out", "w")
+        self.app = subprocess.Popen([sys.executable, "-m", "slicer_optimizer", "serve", str(self.project),
+                                     "--port", str(self.port)], cwd=root, env=self.env,
+                                    stdout=self.out, stderr=subprocess.STDOUT)
+
+    def tearDown(self):
+        if self.app.poll() is None:
+            self.app.kill()
+        self.app.wait()
+        self.out.close()
+        if self.pidfile.exists():
+            with contextlib.suppress(OSError, ValueError):
+                os.kill(int(self.pidfile.read_text()), signal.SIGKILL)
+        self.tmp.cleanup()
+
+    def slicer_running(self) -> bool:
+        try:
+            os.kill(int(self.pidfile.read_text()), 0)
+            return True
+        except (OSError, ValueError):
+            return False
+
+    @unittest.skipIf(paths.WINDOWS, "signals")
+    def test_the_slicer_stops_with_the_app(self):
+        # The cleanup ran only after Ctrl-C or Quit. Killed, the app left the slicer slicing on (for
+        # minutes, with gigabytes), next to the one a restarted app would start.
+        t0 = time.monotonic()
+        while not (self.pidfile.exists() and self.pidfile.read_text().strip() and launcher.health(self.base)):
+            self.assertLess(time.monotonic() - t0, 20, "no slice started")
+            self.assertIsNone(self.app.poll(), "the app stopped")
+            time.sleep(0.05)
+        self.assertTrue(self.slicer_running())
+        self.app.send_signal(signal.SIGTERM)
+        self.assertEqual(self.app.wait(timeout=15), 0)
+        t0 = time.monotonic()
+        while self.slicer_running() and time.monotonic() - t0 < 5:
+            time.sleep(0.05)
+        self.assertFalse(self.slicer_running())
+        self.out.flush()
+        said = (Path(self.tmp.name) / "serve.out").read_text()
+        self.assertIn("stopped 1 slice in progress; it continues next time", said)
+        self.assertNotIn("Traceback", said)
+        runs = json.loads(next((Path(self.tmp.name) / "data" / "projects").glob("*/runs.json")).read_text())["runs"]
+        self.assertEqual(sorted(r["status"] for r in runs), ["queued", "slicing"])  # neither failed: both run next time
 
 
 if __name__ == "__main__":

@@ -4,13 +4,13 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from slicer_optimizer import bambu, overview, presets
+from slicer_optimizer import slicing, overview, presets
 from slicer_optimizer.project3mf import Change, Project
 
 from . import shapes
 
 HAVE_PROFILES = presets.resolve("process", shapes.PROCESS) is not None
-HAVE_CLI = bambu.cli_path().exists()
+HAVE_CLI = slicing.cli_path().exists()
 
 
 def as_changes(diff):
@@ -30,6 +30,21 @@ class Values(unittest.TestCase):
         self.assertEqual((v["time_s"]["is"], v["time_s"]["change"]), ("better", -40.0))
         self.assertEqual(v["grams"]["is"], "same")    # +1 %: within 2 %
         self.assertEqual(v["quality"]["is"], "worse")  # −10 points
+
+
+class WhatThePageGets(unittest.TestCase):
+    def test_filament_colors_are_hex_colors_or_nothing(self):
+        from .fixtures import PRINT_SETTINGS, make_project
+        settings = dict(PRINT_SETTINGS, filament_colour=['#FFFFFF" onmouseover="alert(1)', "#00AE42"])
+        with tempfile.TemporaryDirectory() as d:
+            c = overview.characteristics(Project(make_project(Path(d) / "p.3mf", settings)), 1)
+            ok = overview.characteristics(Project(make_project(Path(d) / "q.3mf", dict(settings, filament_colour=["#00AE42"]))), 1)
+        self.assertEqual([f["colour"] for f in c["filaments"]], [None])   # the plate prints with filament 1
+        self.assertEqual([f["colour"] for f in ok["filaments"]], ["#00AE42"])
+
+    def test_the_goal_people_read_is_strength(self):
+        from slicer_optimizer import search
+        self.assertEqual(search.GOALS["stiffness"]["label"], "Strength (flat-part proxy)")   # the key stays
 
 
 @unittest.skipUnless(HAVE_PROFILES, "needs Bambu Studio's profiles")
@@ -80,8 +95,8 @@ class AgainstTheDefault(unittest.TestCase):
         left = overview.differences(rebuilt, 1)
         self.assertEqual([r["key"] for r in left["rows"]], ["brim_type"])  # kept as the file has it
         same_brim = Project("b.3mf", data=self.default.build([Change("brim_type", "no_brim")]))
-        a = bambu.slice_bytes(rebuilt.source_bytes(), 1)
-        b = bambu.slice_bytes(same_brim.source_bytes(), 1)
+        a = slicing.slice_bytes(rebuilt.source_bytes(), 1)
+        b = slicing.slice_bytes(same_brim.source_bytes(), 1)
         self.assertAlmostEqual(a.total_s, b.total_s, delta=0.01)
         self.assertAlmostEqual(a.grams, b.grams, delta=0.001)
 

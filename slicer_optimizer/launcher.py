@@ -7,6 +7,11 @@ An app that was started before its code changed (an update, a commit) keeps
 running the old code while the pages it serves come from disk. Opening a project
 then restarts it, unless it has slices waiting or running: those would start
 again from zero, so it keeps running and its pages say why.
+
+Only an app that runs this copy of the tool is restarted. One started from
+another copy (a checkout and an installed command, say) is used as it is:
+"different code" there doesn't mean "older code", and each copy's `open` would
+replace the other's app in turn.
 """
 
 from __future__ import annotations
@@ -24,6 +29,9 @@ from pathlib import Path
 from . import paths
 
 LOG = paths.log_file()
+PACKAGE = Path(__file__).resolve().parent  # this copy of the tool
+ALERT = ["on run argv", 'display alert "Slicer optimizer" message (item 1 of argv) as warning', "end run"]
+UNREACHABLE = (urllib.error.URLError, ConnectionError, TimeoutError, OSError)
 
 
 class LaunchError(RuntimeError):
@@ -72,12 +80,26 @@ def _quit(base: str, wait_s: float) -> None:
         time.sleep(0.1)
 
 
+def other_copy(info: dict) -> str | None:
+    """Where the running app's code is, if that is another copy of the tool than this one.
+    An app from before 2026-12-06 doesn't say where its code is: it counts as this copy."""
+    package = info.get("package")
+    if not isinstance(package, str) or not package or not Path(package).is_dir():
+        return None  # unknown, or its folder is gone: its pages can't be served any more either
+    return None if paths.same_file(package, PACKAGE) else package
+
+
 def restart_if_stale(base: str, wait_s: float = 30) -> bool:
     """Quit the app at `base` if it runs older code than what's on disk and has nothing to slice.
     True if it was stopped (start it again)."""
     from .server import code_fingerprint
     info = health(base)
     if info is None or info.get("code") == code_fingerprint():
+        return False
+    elsewhere = other_copy(info)
+    if elsewhere is not None:
+        print(f"slicer-opt: the running app is another copy of this tool ({elsewhere}); using it as it is "
+              "(quit it first to start this copy instead)", file=sys.stderr)
         return False
     busy = _busy(base, info)
     if busy is None or busy > 0:
@@ -103,7 +125,7 @@ def running(base: str) -> bool:
         return False
     except ValueError as e:
         raise LaunchError(f"another program is using {base}; start this app with --port") from e
-    if info.get("app") != "slicer-optimizer":
+    if not isinstance(info, dict) or info.get("app") != "slicer-optimizer":
         raise LaunchError(f"another program is using {base}; start this app with --port")
     return True
 
@@ -154,9 +176,13 @@ def open_projects(files: list[str], port: int = 8765, browser: bool = True) -> l
         except urllib.error.HTTPError as e:
             try:
                 msg = json.loads(e.read()).get("error") or str(e)
-            except ValueError:
+            except (ValueError, AttributeError):
                 msg = str(e)
+            finally:
+                e.close()
             problems.append(f"{Path(f).name}: {msg}")
+        except UNREACHABLE as e:  # it stopped, or took too long: say so instead of a traceback nobody sees
+            problems.append(f"{Path(f).name}: the app didn't answer ({getattr(e, 'reason', None) or e})")
     if not pages:
         pages = [f"{base}/"]
     if browser:
@@ -171,6 +197,5 @@ def alert(message: str) -> None:
     """A macOS alert, for when there's no terminal to print to."""
     if not paths.MAC:
         return
-    subprocess.run(["osascript", "-e", "on run argv", "-e",
-                    'display alert "Slicer optimizer" message (item 1 of argv) as warning', "-e", "end run", message],
-                   capture_output=True)
+    # the message can start with a file's name, and a name can start with "-": see osascript_command
+    subprocess.run(paths.osascript_command(ALERT, [message]), capture_output=True)

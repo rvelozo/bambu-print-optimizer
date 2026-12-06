@@ -1,15 +1,33 @@
 // Draws one layer's toolpaths for run A (and B) on canvases that share one view,
 // so panning or zooming either pane moves both.
 import { featureColor, rampColor, TRAVEL_COLOR } from "./colors.js";
+import { escapeHtml, safeColor } from "./shared.js";
 
-const EXT = 10;   // x0 y0 x1 y1 width height speed flow time feature
+// Each extrusion is analysis.ext_fields long (x0 y0 x1 y1 width height speed flow time feature tool);
+// readers take the count from there, so a field added at the end doesn't break them.
+export const EXT = 11;
 const TRAV = 5;   // x0 y0 x1 y1 time
+const TOOL = 10;
+const NO_TOOL = 255;
+// A lighter plate when lines are drawn in their filament's color: black filament on the dark plate is invisible
+const FILAMENT_PLATE = { bg: "#8f949b", grid: "#9da2a9", ink: "#1e1b16" };  // dark text on the gray plate (5.6:1)
 
-export function parseLayer(buffer) {
+// What the pointer is over, as the tooltip's markup. The feature is a tag read from the G-code:
+// text from the file, so it is escaped here.
+export function segmentTip(hit) {
+  const run = hit.run === 0 ? "A" : "B";
+  return `<strong>${escapeHtml(hit.feature ?? "Unknown")}</strong> <span class="muted">(${run})</span><br>` +
+    (hit.slot ? `filament ${escapeHtml(hit.slot)}<br>` : "") +
+    `${hit.speed.toFixed(0)} mm/s, ${hit.flow.toFixed(1)} mm³/s<br>` +
+    `line ${hit.width.toFixed(2)} × ${hit.height.toFixed(2)} mm, ${hit.length.toFixed(2)} mm long<br>` +
+    `${hit.time < 1 ? (hit.time * 1000).toFixed(0) + " ms" : hit.time.toFixed(1) + " s"} at X ${hit.x.toFixed(1)} Y ${hit.y.toFixed(1)}`;
+}
+
+export function parseLayer(buffer, stride = EXT) {
   const head = new Uint32Array(buffer, 0, 2);
   const nExt = head[0], nTrav = head[1];
   const floats = new Float32Array(buffer, 8);
-  return { nExt, nTrav, ext: floats.subarray(0, nExt * EXT), trav: floats.subarray(nExt * EXT, nExt * EXT + nTrav * TRAV) };
+  return { nExt, nTrav, stride, ext: floats.subarray(0, nExt * stride), trav: floats.subarray(nExt * stride, nExt * stride + nTrav * TRAV) };
 }
 
 export class LayerView {
@@ -30,8 +48,10 @@ export class LayerView {
     new ResizeObserver(() => this.redraw()).observe(canvasA);
   }
 
-  set({ a, b, featuresA, featuresB, colorBy, showTravel, overlay, cap, seamsA, seamsB, showSeams }) {
+  set({ a, b, featuresA, featuresB, colorBy, showTravel, overlay, cap, seamsA, seamsB, showSeams, filamentColors }) {
     this.data = [a || null, b || null];
+    // slot (1-based) -> CSS color, each checked: a file's color never reaches the canvas as written
+    this.filamentColors = Object.fromEntries(Object.entries(filamentColors || {}).map(([slot, c]) => [slot, safeColor(c)]));
     this.seams = [seamsA || [], seamsB || []];
     this.showSeams = !!showSeams;
     this.features = [featuresA || [], featuresB || []];
@@ -46,13 +66,13 @@ export class LayerView {
   }
 
   computeRange() {
-    if (this.colorBy === "feature") return null;
+    if (this.colorBy === "feature" || this.colorBy === "filament") return null;
     const field = { speed: 6, flow: 7, width: 4 }[this.colorBy];
     let lo = Infinity, hi = -Infinity;
     for (const d of this.data) {
       if (!d) continue;
       for (let i = 0; i < d.nExt; i++) {
-        const v = d.ext[i * EXT + field];
+        const v = d.ext[i * d.stride + field];
         if (v < lo) lo = v;
         if (v > hi) hi = v;
       }
@@ -84,6 +104,19 @@ export class LayerView {
     });
   }
 
+  // Keyboard pan (in eighths of the pane) and zoom about the pane's middle
+  pan(dx, dy) {
+    const c = this.canvases[0];
+    this.view.cx += (dx * (c.clientWidth || 600)) / 8 / this.view.scale;
+    this.view.cy += (dy * (c.clientHeight || 400)) / 8 / this.view.scale;
+    this.redraw();
+  }
+
+  zoom(k) {
+    this.view.scale = Math.max(0.5, Math.min(400, this.view.scale * k));
+    this.redraw();
+  }
+
   toScreen(x, y, w, h) {
     const v = this.view;
     return [(x - v.cx) * v.scale + w / 2, h / 2 - (y - v.cy) * v.scale];
@@ -97,9 +130,17 @@ export class LayerView {
   colorOf(run, i) {
     const d = this.data[run];
     if (this.overlay) return this.overlayColors[run];
-    if (this.colorBy === "feature") return featureColor(this.features[run][d.ext[i * EXT + 9]]);
+    if (this.colorBy === "feature") return featureColor(this.features[run][d.ext[i * d.stride + 9]]);
+    if (this.colorBy === "filament") {
+      const tool = d.stride > TOOL ? d.ext[i * d.stride + TOOL] : NO_TOOL;
+      return tool === NO_TOOL ? "rgb(200,200,200)" : (this.filamentColors[tool + 1] || "rgb(200,200,200)");
+    }
     const r = this.range;
-    return rampColor((d.ext[i * EXT + r.field] - r.min) / (r.max - r.min));
+    return rampColor((d.ext[i * d.stride + r.field] - r.min) / (r.max - r.min));
+  }
+
+  plateColors() {
+    return this.colorBy === "filament" && !this.overlay ? FILAMENT_PLATE : this.plate;
   }
 
   draw(pane) {
@@ -113,7 +154,7 @@ export class LayerView {
     }
     const ctx = canvas.getContext("2d");
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.fillStyle = this.plate.bg;
+    ctx.fillStyle = this.plateColors().bg;
     ctx.fillRect(0, 0, w, h);
     this.drawGrid(ctx, w, h);
     const runs = this.overlay ? [0, 1] : [pane];
@@ -135,7 +176,7 @@ export class LayerView {
     const step = v.scale * 10 < 12 ? 50 : 10;
     const [wx0, wy1] = this.toWorld(0, 0, w, h);
     const [wx1, wy0] = this.toWorld(w, h, w, h);
-    ctx.strokeStyle = this.plate.grid;
+    ctx.strokeStyle = this.plateColors().grid;
     ctx.lineWidth = 1;
     ctx.beginPath();
     for (let x = Math.ceil(wx0 / step) * step; x <= wx1; x += step) {
@@ -156,8 +197,9 @@ export class LayerView {
     const candidates = [0.5, 1, 2, 5, 10, 20, 50, 100];
     const mm = candidates.find((m) => m * v.scale >= 60) || 100;
     const px = mm * v.scale;
-    ctx.strokeStyle = "#e9e1cf";
-    ctx.fillStyle = "#e9e1cf";
+    const ink = this.plateColors().ink || "#e9e1cf";
+    ctx.strokeStyle = ink;
+    ctx.fillStyle = ink;
     ctx.lineWidth = 2;
     ctx.beginPath();
     ctx.moveTo(w - 16 - px, h - 16);
@@ -204,7 +246,7 @@ export class LayerView {
     const groups = new Map();
     const margin = 20;
     for (let i = 0; i < d.nExt; i++) {
-      const o = i * EXT;
+      const o = i * d.stride;
       const [ax, ay] = this.toScreen(e[o], e[o + 1], w, h);
       const [bx, by] = this.toScreen(e[o + 2], e[o + 3], w, h);
       if ((ax < -margin && bx < -margin) || (ax > w + margin && bx > w + margin) ||
@@ -241,7 +283,7 @@ export class LayerView {
       if (!d) continue;
       const e = d.ext;
       for (let i = 0; i < d.nExt; i++) {
-        const o = i * EXT;
+        const o = i * d.stride;
         const x0 = e[o], y0 = e[o + 1], x1 = e[o + 2], y1 = e[o + 3];
         const dx = x1 - x0, dy = y1 - y0;
         const l2 = dx * dx + dy * dy;
@@ -253,10 +295,12 @@ export class LayerView {
       }
     }
     if (!best) return null;
-    const e = this.data[best.run].ext, o = best.i * EXT;
+    const dd = this.data[best.run], e = dd.ext, o = best.i * dd.stride;
     const len = Math.hypot(e[o + 2] - e[o], e[o + 3] - e[o + 1]);
+    const tool = dd.stride > TOOL ? e[o + TOOL] : NO_TOOL;
     return {
       run: best.run, feature: this.features[best.run][e[o + 9]], width: e[o + 4], height: e[o + 5],
+      slot: tool === NO_TOOL ? null : tool + 1,
       speed: e[o + 6], flow: e[o + 7], time: e[o + 8], length: len, x: (e[o] + e[o + 2]) / 2, y: (e[o + 1] + e[o + 3]) / 2,
     };
   }
@@ -302,12 +346,7 @@ export class LayerView {
       const r = canvas.getBoundingClientRect();
       const hit = this.nearest(pane, ev.clientX - r.left, ev.clientY - r.top);
       if (!hit) { this.tooltip.hidden = true; return; }
-      const run = hit.run === 0 ? "A" : "B";
-      this.tooltip.innerHTML =
-        `<strong>${hit.feature}</strong> <span class="muted">(${run})</span><br>` +
-        `${hit.speed.toFixed(0)} mm/s, ${hit.flow.toFixed(1)} mm³/s<br>` +
-        `line ${hit.width.toFixed(2)} × ${hit.height.toFixed(2)} mm, ${hit.length.toFixed(2)} mm long<br>` +
-        `${hit.time < 1 ? (hit.time * 1000).toFixed(0) + " ms" : hit.time.toFixed(1) + " s"} at X ${hit.x.toFixed(1)} Y ${hit.y.toFixed(1)}`;
+      this.tooltip.innerHTML = segmentTip(hit);
       this.tooltip.style.left = `${ev.clientX + 14}px`;
       this.tooltip.style.top = `${ev.clientY + 14}px`;
       this.tooltip.hidden = false;

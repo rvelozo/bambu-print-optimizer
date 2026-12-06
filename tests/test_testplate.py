@@ -18,9 +18,22 @@ SETTINGS = dict(U1_SETTINGS, printable_area=["0.5x1", "270.5x1", "270.5x271", "0
                 wipe_tower_x=["15"], wipe_tower_y=["206.752"], prime_tower_width="30")
 
 
+class U1Presets:
+    """The U1's process preset as far as these tests go: prime volume 45, as Snapmaker Orca ships it."""
+    process = {"prime_volume": "45"}
+    found = True
+    slicer = None
+
+    def group(self, key):
+        return "process" if key in self.process else None
+
+    def process_default(self, key):
+        return self.process.get(key)
+
+
 def make(**kw):
     args = dict(settings_raw=json.dumps(SETTINGS, indent=4).encode(), application="Snapmaker_Orca-2.4.2", core=4,
-                surfaces=[1, 2], depths=[0, 2, 3])
+                surfaces=[1, 2], depths=[0, 2, 3], presets=U1Presets())
     args.update(kw)
     return testplate.make(**args)
 
@@ -69,6 +82,23 @@ class Build(unittest.TestCase):
             settings = json.loads(z.read("Metadata/project_settings.config"))
         self.assertEqual(settings["prime_volume"], "15")
         self.assertEqual(plate.describe()["prime_volume"], "15")
+        # listed among the project's changed settings: Snapmaker Orca prints the preset's 45 for a
+        # setting that isn't (the plate "at 20" sliced to 22.50 g, tower 8.80 g, the same as at 45)
+        self.assertEqual(settings["different_settings_to_system"][0], "prime_volume;sparse_infill_density")
+        self.assertEqual(make(prime_volume="15").data, plate.data)             # still the same bytes every time
+        back = json.loads(zipfile.ZipFile(io.BytesIO(make(prime_volume="45").data)).read("Metadata/project_settings.config"))
+        self.assertEqual(back["different_settings_to_system"][0], "sparse_infill_density")   # the preset's own value: no change to list
+
+    def test_a_prime_volume_the_slicer_would_not_use_is_refused(self):
+        self.assertEqual(testplate.purge_floor(SETTINGS, [4, 1, 2]), 15.0)
+        for bad in ("10", "nan", "inf", "0", "x"):                 # 10 is below the filaments' minimal purge of 15
+            with self.assertRaises(ProjectError, msg=bad):
+                make(prime_volume=bad)
+
+    def test_whole_numbers_only(self):
+        for kw in ({"core": True}, {"core": 4.0}, {"surfaces": [1.9, 2]}, {"depths": [2.7]}, {"depths": ["x"]}, {"depths": [True]}):
+            with self.assertRaises(ProjectError, msg=kw):
+                make(**kw)
 
     def test_refusals(self):
         for kw in ({"core": 9}, {"surfaces": []}, {"surfaces": [4]}, {"surfaces": [1, 1]}, {"surfaces": [1, 2, 3, 5, 6]},
@@ -98,6 +128,20 @@ class Build(unittest.TestCase):
             with self.assertRaises(ProjectError):
                 testplate.save(plate, path)
             testplate.save(plate, path, overwrite=True)
+            self.assertEqual([f.name for f in Path(d).iterdir()], ["test.3mf"])   # no temporary file left behind
+
+    def test_never_saved_over_the_project_it_was_made_from(self):
+        plate = make()
+        with tempfile.TemporaryDirectory() as d:
+            source = Path(d) / "Owl.3mf"
+            source.write_bytes(b"the project")
+            (Path(d) / "Owl.tmp").write_bytes(b"someone's file")       # "<name>.tmp" used to be written over
+            for dest in (source, Path(d) / "sub" / ".." / "Owl.3mf", Path(d) / "Owl"):
+                with self.assertRaises(ProjectError, msg=dest):
+                    testplate.save(plate, dest, overwrite=True, source=source)   # even when a dialog said "replace"
+            self.assertEqual(source.read_bytes(), b"the project")
+            testplate.save(plate, Path(d) / "Owl - color test.3mf", overwrite=True, source=source)
+            self.assertEqual((Path(d) / "Owl.tmp").read_bytes(), b"someone's file")
 
 
 class SlicedLikeTheHandMadePlate(unittest.TestCase):

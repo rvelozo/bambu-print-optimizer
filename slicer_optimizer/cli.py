@@ -3,14 +3,32 @@
 from __future__ import annotations
 
 import argparse
+import math
 import sys
 from pathlib import Path
 
-from . import fmt, slicers, slicing
+from . import fmt, paths, slicers, slicing
 from .slicing import SliceError, SliceResult
 from .project3mf import Project, ProjectError
 from .rules import check_settings, check_slice, load_rules
-from .trial import PlannedChange, plan_changes, run_trial, save_variant
+from .trial import plan_changes, run_trial, save_variant
+
+
+def _project(path: str) -> Project:
+    """The project at path, or a plain message about what's wrong with the file."""
+    try:
+        pr = Project(path)
+    except (ProjectError, FileNotFoundError):
+        raise
+    except IsADirectoryError:
+        raise ProjectError(f"{path} is a folder; give a .3mf file") from None
+    except OSError as e:
+        raise ProjectError(f"can't read {path}: {e.strerror or e}") from None
+    except Exception as e:  # broken XML or JSON inside, a zip Python can't unpack
+        raise ProjectError(f"{Path(path).name} can't be read as a project ({type(e).__name__}: {e})") from None
+    if not isinstance(pr.print_settings, dict):
+        raise ProjectError(f"{Path(path).name} is not a Bambu Studio or Snapmaker Orca project (its settings can't be read)")
+    return pr
 
 
 def _plates(project: Project, arg: str | None) -> list[int]:
@@ -37,7 +55,7 @@ def _plate_title(project: Project, plate: int) -> str:
 # ---- info ----------------------------------------------------------------------
 
 def cmd_info(args) -> int:
-    pr = Project(args.project)
+    pr = _project(args.project)
     ps = pr.print_settings
     print(f"{pr.path.name} · saved by {pr.application or pr.studio_version} · sliced with {pr.slicer.label()}")
     print(f"Printer: {ps.get('printer_settings_id')} · Process: {ps.get('print_settings_id')}")
@@ -80,7 +98,7 @@ def _print_findings(findings) -> int:
 
 
 def cmd_check(args) -> int:
-    pr = Project(args.project)
+    pr = _project(args.project)
     rules = load_rules(pr.path, Path(args.rules) if args.rules else None)
     if rules.empty:
         print("No rules file (looked for <project>.rules.json and slicer-rules.json next to the project).")
@@ -96,12 +114,23 @@ def cmd_check(args) -> int:
         print("\nSlices")
         for plate in _plates(pr, args.plate):
             res = slicing.slice_file(pr.path, plate, use_cache=not args.no_cache)
-            sf = check_slice(res, rules)
+            feature_s, how = res.feature_s, ""
+            if not feature_s:
+                # Snapmaker Orca reports no time per feature: this tool's reading of the G-code
+                # splits it, as the app does. Without it "no supports" would be said of any slice.
+                from . import layers
+                feature_s = layers.load_or_build(res.folder, plate).get("time_by_feature") or {}
+                how = " (time per feature from this tool's time model)"
+            sf = check_slice(res, rules, feature_s)
             if sf:
                 errors += _print_findings(sf)
+            elif not feature_s:
+                print(f"  ok      plate {plate}: {fmt.dur(res.total_s)}, {fmt.grams(res.grams)}, supports unknown "
+                      "(no time per feature for this slice)")
             else:
-                sup = f", supports {fmt.dur(res.support_s)}" if res.support_s else ", no supports"
-                print(f"  ok      plate {plate}: {fmt.dur(res.total_s)}, {fmt.grams(res.grams)}{sup}")
+                support_s = sum(v for k, v in feature_s.items() if k.startswith("Support"))
+                sup = f", supports {fmt.dur(support_s)}" if support_s else ", no supports"
+                print(f"  ok      plate {plate}: {fmt.dur(res.total_s)}, {fmt.grams(res.grams)}{sup}{how}")
     return 1 if errors else 0
 
 
@@ -122,7 +151,7 @@ def _noise(res: SliceResult) -> str:
 
 
 def cmd_slice(args) -> int:
-    pr = Project(args.project)
+    pr = _project(args.project)
     for plate in _plates(pr, args.plate):
         res = slicing.slice_file(pr.path, plate, use_cache=not args.no_cache, repeats=args.repeat)
         print(f"Plate {plate} · {_plate_title(pr, plate)}")
@@ -207,8 +236,10 @@ def _print_trial(trial, title: str, min_feature_s: float = 1.0) -> None:
 
 
 def cmd_try(args) -> int:
-    pr = Project(args.project)
+    pr = _project(args.project)
     sets = _parse_sets(args.set, args.remove)
+    if args.save and paths.same_file(args.save, pr.path):  # under any spelling, and before anything is sliced
+        raise ProjectError("refusing to overwrite the source project; pick another file name for --save")
     planned = plan_changes(pr, args.plate, sets, args.object, args.print_wide, args.allow_unknown)
     header = f"Plate {args.plate} · {_plate_title(pr, args.plate)}"
     if args.each and len(sets) > 1:
@@ -230,7 +261,7 @@ def cmd_try(args) -> int:
 
 def cmd_analyze(args) -> int:
     from . import layers
-    pr = Project(args.project)
+    pr = _project(args.project)
     for plate in _plates(pr, args.plate):
         res = slicing.slice_file(pr.path, plate, use_cache=not args.no_cache)
         an = layers.load_or_build(res.folder, plate)
@@ -263,7 +294,7 @@ def cmd_search(args) -> int:
     import time as _time
     from . import layers, metrics, search
     from .project3mf import Change
-    pr = Project(args.project)
+    pr = _project(args.project)
     knobs = []
     for item in args.knob:
         if "=" not in item:
@@ -316,7 +347,12 @@ def _print_log(pr: Project):
 
 def cmd_log(args) -> int:
     from . import layers
-    pr = Project(args.project)
+    from .prints import parse_duration
+    if args.time and parse_duration(args.time) <= 0:  # refused here, before anything is sliced
+        raise ValueError("--time must be positive, like 2h10m")
+    if args.weight is not None and not (math.isfinite(args.weight) and args.weight > 0):
+        raise ValueError("--weight must be a positive number of grams, like 129.5")
+    pr = _project(args.project)
     res = slicing.slice_file(pr.path, args.plate)
     an = layers.load_or_build(res.folder, args.plate)
     item = _print_log(pr).add({
@@ -334,7 +370,7 @@ def cmd_log(args) -> int:
 
 
 def cmd_prints(args) -> int:
-    pr = Project(args.project)
+    pr = _project(args.project)
     log = _print_log(pr)
     if not log.items:
         print("No prints logged yet. After a print: slicer-opt log PROJECT --plate N --time 2h10m --weight 129")
@@ -377,8 +413,8 @@ def cmd_open(args) -> int:
 # ---- cache ---------------------------------------------------------------------
 
 def _stale_app() -> str | None:
-    """Why pruning now would hurt the app that's running, if it would: code older than this
-    still lists runs of other slicer versions, and slices them again once their folders go."""
+    """Why pruning now would hurt the app that's running, if it would: other code than this
+    may still list runs of other slicer versions, and slice them again once their folders go."""
     from .launcher import health
     from .server import code_fingerprint, running_instance
     other = running_instance()
@@ -387,16 +423,33 @@ def _stale_app() -> str | None:
     info = health(f"http://127.0.0.1:{other['port']}") or {}
     if info.get("code") == code_fingerprint():
         return None
-    return (f"the app running on port {other['port']} is older than this code and still shows runs of other "
+    return (f"the app running on port {other['port']} runs other code than this and may still show runs of other "
             "slicer versions; quit it first (slicer-opt open restarts it when it's idle)")
 
 
+def _running_app() -> str | None:
+    """Why clearing the cache now would hurt: an app is running, whose finished runs read their
+    layers from these folders and whose slice in progress works in one of them."""
+    from .server import running_instance
+    other = running_instance()
+    if other is None:
+        return None
+    return (f"the app is running (port {other.get('port', '?')}) and its runs use these slices; "
+            "quit it first, then clear the cache")
+
+
 def cmd_cache(args) -> int:
-    from . import paths
     from .server import referenced_slices
     if args.clear:
+        entries = slicing.cache_entries()
+        total = fmt.size(sum(e["bytes"] for e in entries))
+        if args.dry_run:
+            print(f"--clear would remove {len(entries)} folders, {total}: every cached slice, used by runs or not.")
+            return 0
+        if (problem := _running_app()) is not None:
+            raise ProjectError(problem)
         slicing.clear_cache()
-        print("Cache cleared.")
+        print(f"Cache cleared: {len(entries)} folders, {total}.")
         return 0
     installed = slicing.installed_tags()
     entries = slicing.cache_entries()
@@ -536,7 +589,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("cache", help="size of the slice cache per slicer version; prune or clear it")
     p.add_argument("--prune", action="store_true",
                    help="remove other slicer versions' slices, unused old slices and leftover work folders")
-    p.add_argument("--dry-run", action="store_true", help="list what --prune would remove")
+    p.add_argument("--dry-run", action="store_true", help="list what --prune (or --clear) would remove, and remove nothing")
     p.add_argument("--days", type=float, default=30, help="unused slices older than this are pruned (default 30)")
     p.add_argument("--clear", action="store_true", help="remove every cached slice")
     p.set_defaults(func=cmd_cache)
@@ -547,8 +600,12 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         return args.func(args)
-    except (ProjectError, SliceError, ValueError, FileNotFoundError) as e:
+    except (ProjectError, SliceError, ValueError) as e:
         print(f"slicer-opt: {e}", file=sys.stderr)
+        return 2
+    except OSError as e:  # a file that isn't there, a folder where a file belongs, no permission
+        what = f"{e.strerror}: {e.filename}" if e.strerror and e.filename else str(e)
+        print(f"slicer-opt: {what}", file=sys.stderr)
         return 2
 
 

@@ -4,6 +4,7 @@ No slicing here: the hub runs without its worker, so runs stay queued, or the
 slicer is replaced by a stub.
 """
 
+import contextlib
 import importlib
 import io
 import json
@@ -15,10 +16,11 @@ import unittest
 import zipfile
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 from slicer_optimizer.project3mf import ProjectError
 
-from .fixtures import PRINT_SETTINGS, make_project
+from .fixtures import MODEL_SETTINGS, PRINT_SETTINGS, make_project
 
 
 def rewrite_setting(path: Path, key: str, value: str) -> None:
@@ -30,6 +32,15 @@ def rewrite_setting(path: Path, key: str, value: str) -> None:
             if info.filename == "Metadata/project_settings.config":
                 data = (json.dumps({**PRINT_SETTINGS, key: value}, indent=4) + "\n").encode()
             z.writestr(info, data)
+
+
+def project_bytes(settings: bytes | None = None, model: bytes | None = None) -> bytes:
+    """A project file with these two entries as given (broken ones, to see what the app makes of them)."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("Metadata/project_settings.config", settings if settings is not None else json.dumps(PRINT_SETTINGS).encode())
+        z.writestr("Metadata/model_settings.config", model if model is not None else MODEL_SETTINGS.encode())
+    return buf.getvalue()
 
 
 class HubTest(unittest.TestCase):
@@ -256,6 +267,248 @@ class HubTest(unittest.TestCase):
         fresh = self.server.Hub(start_worker=False)
         self.assertEqual(fresh.resume_pending(), ["part one.3mf"])
         self.assertEqual(fresh.worker.q.qsize(), 2)
+
+    def test_a_project_that_cant_be_opened_doesnt_stop_the_others_from_resuming(self):
+        # Whatever went wrong for one project came out of resume_pending and ended the start:
+        # `slicer-opt serve` printed "Expecting value: line 1 column 1 (char 0)" and exited 2.
+        a = self.hub.open(self.file)
+        self.hub.open(make_project(self.file.with_name("second.3mf")))
+        gone = self.hub.open(make_project(self.file.with_name("third.3mf")))
+        gone.path.unlink()
+        load = self.server.App.load
+
+        def failing(app):
+            if app.id == a.id:
+                raise RuntimeError("one of its records can't be read")
+            load(app)
+
+        fresh = self.server.Hub(start_worker=False)
+        err = io.StringIO()
+        with mock.patch.object(self.server.App, "load", failing), contextlib.redirect_stderr(err):
+            self.assertEqual(fresh.resume_pending(), ["second.3mf"])
+        said = err.getvalue()  # and it says which, and why
+        self.assertIn(f"not continuing the slices of {a.path}: RuntimeError: one of its records can't be read", said)
+        self.assertIn(f"not continuing the slices of {gone.path}: {gone.path} was moved or deleted", said)
+
+    def test_an_unreadable_record_doesnt_keep_a_project_from_opening(self):
+        app = self.hub.open(self.file)
+        for name in ("runs.json", "prints.json", "project.json"):
+            (app.dir / name).write_text("{")  # cut short, as after a crash or a sync conflict
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            fresh = self.server.Hub(start_worker=False)
+            self.assertEqual(fresh.resume_pending(), [])
+            self.assertEqual(fresh.recent(), [])      # not listed until its file is opened again
+            again = fresh.open(self.file)
+        self.assertEqual(sorted(r["plate"] for r in again.runs.current()), [1, 2])  # starts over, with the current settings
+        self.assertEqual(again.prints.items, [])
+        self.assertEqual([p["id"] for p in fresh.recent()], [app.id])
+        kept = sorted(p.name.split(".bad-")[0] for p in app.dir.iterdir() if ".bad-" in p.name)
+        self.assertEqual(kept, ["prints.json", "project.json", "runs.json"])  # set aside, not deleted
+        for what in ("list of runs", "print log", "project record"):
+            self.assertIn(f"the {what} in {app.dir}", err.getvalue())
+
+    def test_a_project_still_reading_its_file_doesnt_break_the_lists(self):
+        # The hub lists a project before load() has read its file (the worker needs to find the runs
+        # load() queues). For a 400 MB file that takes 0.2 s, and meanwhile the home page's list,
+        # its thumbnails and the hub's own tick failed on project being None.
+        app = self.hub.open(self.file)
+        fresh = self.server.Hub(start_worker=False)
+        loading = self.server.App(fresh, app.path)  # as Hub._create has it while load() runs
+        fresh.apps[loading.id] = loading
+        self.assertFalse(loading.ready)
+        item = fresh.recent()[0]
+        self.assertEqual((item["id"], item["open"]), (app.id, False))
+        self.assertEqual(fresh.thumbnail(app.id), bytes(range(256)) * 8)  # from the file itself
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            fresh.tick_once()
+        self.assertEqual(err.getvalue(), "")
+        loading.load()
+        self.assertTrue(loading.ready)
+        self.assertTrue(fresh.recent()[0]["open"])
+
+    def test_one_failing_step_doesnt_hold_the_others_back(self):
+        # One try around all three steps: an optimization that raised kept the same project's
+        # color plans from ever advancing.
+        a = self.hub.open(self.file)
+        b = self.hub.open(make_project(self.file.with_name("second.3mf")))
+        ticked = []
+
+        def broken():
+            raise RuntimeError("boom")
+
+        a.optimizations.tick = broken
+        a.colorplans.tick = lambda: ticked.append("a colors")
+        b.optimizations.tick = lambda: ticked.append("b optimize")
+        b.colorplans.tick = lambda: ticked.append("b colors")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.hub.tick_once()
+            self.hub.tick_once()
+        self.assertEqual(ticked, ["a colors", "b optimize", "b colors"] * 2)
+        self.assertIn("part one.3mf: advancing its optimizations failed", err.getvalue())
+        self.assertEqual(err.getvalue().count("RuntimeError: boom"), 1)  # logged once, not every two seconds
+
+    def test_removing_a_project_stops_its_slices(self):
+        # "Remove from list" only hid it: its plates went on slicing where nobody could see or stop
+        # them, and every start of the app continued them.
+        slicing_now, stopped = threading.Event(), threading.Event()
+
+        def slice_bytes(data, plate, **kw):
+            slicing_now.set()
+            stopped.wait(5)
+            raise self.server.slicing.SliceError(f"slicing plate {plate} was stopped")
+
+        def stop_all():
+            stopped.set()
+            return 1
+
+        with mock.patch.object(self.server.slicing, "slice_bytes", slice_bytes), \
+                mock.patch.object(self.server.slicing, "stop_all", stop_all):
+            hub = self.server.Hub(start_worker=False)
+            app = hub.open(self.file)
+            hub.worker.start()
+            self.assertTrue(slicing_now.wait(5))
+            self.assertEqual(hub.waiting(), 2)
+            hub.forget(app.id)
+            self.assertTrue(stopped.is_set())  # the slice in progress
+            t0 = time.time()
+            while hub.worker.current is not None and time.time() - t0 < 5:
+                time.sleep(0.01)
+        self.assertEqual((hub.waiting(), hub.recent(), list(hub.apps)), (0, [], []))
+        self.assertTrue(hub.worker.is_alive())
+        stored = json.loads((app.dir / "runs.json").read_text())["runs"]
+        self.assertEqual({r["status"] for r in stored} - {"queued", "slicing"}, set())  # none failed: they wait
+        with self.assertRaises(self.server.NotFound):  # a page left open on it doesn't bring it back
+            hub.get(app.id)
+        fresh = self.server.Hub(start_worker=False)  # nor does the next start
+        self.assertEqual(fresh.resume_pending(), [])
+        again = fresh.open(self.file)  # opening its file does
+        self.assertEqual([r["status"] for r in again.runs.current()], ["queued", "queued"])
+        self.assertEqual(fresh.worker.q.qsize(), 2)
+        self.assertEqual(self.server.Hub(start_worker=False).resume_pending(), ["part one.3mf"])
+
+    def test_forget_takes_only_a_project_id(self):
+        # the id went into a path unchecked: ../../<folder> rewrote any project.json on the disk
+        self.hub.open(self.file)
+        victim = Path(self.tmp.name) / "victim"
+        victim.mkdir()
+        theirs = '// another tool\'s file\n{"name": "x",}\n'
+        (victim / "project.json").write_text(theirs)
+        for pid in (os.path.relpath(victim, self.server.DATA / "projects"), "", "0123456789abcdef"):
+            with self.assertRaises(self.server.NotFound):
+                self.hub.forget(pid)
+        self.assertEqual((victim / "project.json").read_text(), theirs)
+
+    def test_nothing_is_started_once_the_app_is_quitting(self):
+        done = []
+        with mock.patch.object(self.server.App, "process", lambda app, run_id: done.append(run_id)):
+            hub = self.server.Hub(start_worker=False)
+            app = hub.open(self.file)  # two runs waiting
+            hub.stopping = True
+            hub.worker.start()
+            hub.worker.join(5)
+        self.assertFalse(hub.worker.is_alive())
+        self.assertEqual(done, [])
+        self.assertEqual({r["status"] for r in app.runs.current()}, {"queued"})  # for the next start
+
+    def test_a_file_that_cant_be_opened_leaves_no_copy(self):
+        # Only "not a zip" was cleaned up. These left their copy (up to 1 GB each) in the data folder.
+        good = self.file.read_bytes()
+        broken = {"model settings that aren't XML": project_bytes(model=b"<config><object id='1'></config>"),
+                  "settings that aren't JSON": project_bytes(settings=b"{not json"),
+                  "settings of another shape": project_bytes(settings=b"[1, 2, 3]")}
+        for what, data in broken.items():
+            with self.assertRaises(ProjectError, msg=what) as c:
+                self.hub.upload("dropped.3mf", io.BytesIO(data), len(data))
+            self.assertIn("dropped.3mf", str(c.exception), what)
+        with self.assertRaisesRegex(ProjectError, "not a .3mf"):
+            self.hub.upload(".3mf", io.BytesIO(good), len(good))  # no name to keep it under
+        with mock.patch.object(self.hub, "open", side_effect=RuntimeError("couldn't open it after all")):
+            with self.assertRaises(RuntimeError):
+                self.hub.upload("fine.3mf", io.BytesIO(good), len(good))
+        uploads = self.server.DATA / "uploads"
+        self.assertEqual(sorted(p.name for p in uploads.rglob("*")) if uploads.exists() else [], [])
+        kept = self.hub.upload("fine.3mf", io.BytesIO(good), len(good))  # and a good one is still kept
+        self.assertEqual(kept.path.read_bytes(), good)
+
+    def test_a_file_with_broken_content_is_refused_in_words(self):
+        bad = self.file.with_name("broken model.3mf")
+        bad.write_bytes(project_bytes(model=b"<config><object id='1'></config>"))
+        with self.assertRaisesRegex(ProjectError, "broken model.3mf can't be read as a project"):
+            self.hub.open(bad)
+        self.assertEqual(self.hub.apps, {})
+
+    def test_a_picture_too_large_to_be_one_is_not_read(self):
+        # A 300 kB project held a 300 MB "plate picture": asking for it took the app from 27 to 640 MB
+        big = self.file.with_name("big picture.3mf")
+        with zipfile.ZipFile(self.file) as src, zipfile.ZipFile(big, "w", zipfile.ZIP_DEFLATED) as out:
+            for info in src.infolist():
+                huge = info.filename == "Metadata/plate_1.png"
+                out.writestr(info.filename, b"\0" * (self.server.MAX_THUMBNAIL + 1) if huge else src.read(info))
+        self.assertLess(big.stat().st_size, 100_000)
+        app = self.hub.open(big)
+        self.assertIsNone(app.thumbnail(1, small=False))
+        self.assertIsNone(self.server.Hub(start_worker=False).thumbnail(app.id))  # read from the file on disk
+        with mock.patch.object(self.server, "MAX_THUMBNAIL", self.server.MAX_THUMBNAIL + 1):
+            self.assertEqual(len(app.thumbnail(1, small=False)), self.server.MAX_THUMBNAIL)  # at the limit: served
+
+    def test_a_variant_is_never_saved_over_the_project_under_another_spelling(self):
+        other = self.file.with_name(self.file.name.upper())
+        if not other.exists():
+            self.skipTest("this volume tells PART ONE.3MF from part one.3mf")
+        app = self.hub.open(self.file)
+        before = self.file.read_bytes()
+        run = app.runs.add(1, [{"key": "bridge_speed", "value": "80", "object_id": None}], None, "trial")
+        sliced = SimpleNamespace(sha256="0" * 64, total_s=100.0, grams=10.0)
+        with mock.patch.object(self.server.slicing, "slice_bytes", lambda data, plate, **kw: sliced):
+            with self.assertRaisesRegex(ProjectError, "refusing to overwrite the source project"):
+                app.save_run(run, str(other), overwrite=True)  # what the Save dialog's "Replace" sends
+        self.assertEqual(self.file.read_bytes(), before)
+
+    def test_only_hex_colors_reach_the_page(self):
+        # a filament's color goes into style attributes on the page
+        f = make_project(self.file.with_name("colors.3mf"),
+                         {**PRINT_SETTINGS, "filament_colour": ["#FFFFFF", 'red" onmouseover="alert(1)']})
+        info = self.hub.open(f).project_info()
+        self.assertEqual([x["colour"] for x in info["filaments"]], ["#FFFFFF", None])
+
+
+class Dialogs(unittest.TestCase):
+    """The macOS Open and Save dialogs, without opening one: the command each would run is looked
+    at, and run only with a script in its place that returns its arguments."""
+
+    def setUp(self):
+        from slicer_optimizer import paths, server
+        self.paths, self.server = paths, server
+
+    def command(self, call, *args):
+        done = SimpleNamespace(returncode=0, stdout="/somewhere/chosen.3mf\n", stderr="")
+        with mock.patch.object(self.paths, "MAC", True), \
+                mock.patch.object(self.server.subprocess, "run", return_value=done) as run:
+            self.assertEqual(call(*args), "/somewhere/chosen.3mf")
+        return run.call_args.args[0]
+
+    def test_values_are_arguments_never_script(self):
+        # a variant's suggested name comes from the project's name, which comes from anywhere
+        name = '-eproperty x : (do shell script "echo ran") --.3mf'
+        save = self.command(self.server.choose_save_path, Path("/tmp"), name, "Save this variant as")
+        self.assertEqual(save[save.index("--"):], ["--", "/tmp", name, "Save this variant as"])
+        self.assertNotIn(name, " ".join(save[:save.index("--")]))  # nowhere in the script itself
+        pick = self.command(self.server.choose_project, Path("/tmp"))
+        self.assertEqual(pick[pick.index("--"):], ["--", "/tmp"])
+        self.assertIn("Open a Bambu Studio or Snapmaker Orca project", " ".join(pick))  # both slicers' files open here
+
+    @unittest.skipUnless(os.uname().sysname == "Darwin", "needs macOS")
+    def test_osascript_hands_them_over_as_they_are(self):
+        import subprocess
+        name = '-eproperty x : (do shell script "echo ran") --.3mf'
+        save = self.command(self.server.choose_save_path, Path("/tmp"), name, "-s o")
+        echo = ["on run argv", 'return (item 1 of argv) & "|" & (item 2 of argv) & "|" & (item 3 of argv)', "end run"]
+        cmd = ["osascript"] + [x for line in echo for x in ("-e", line)] + save[save.index("--"):]
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        self.assertEqual((out.returncode, out.stdout.strip()), (0, f"/tmp|{name}|-s o"), out.stderr)
 
 
 if __name__ == "__main__":

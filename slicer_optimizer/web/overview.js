@@ -1,7 +1,6 @@
 // The Overview tab: what this file is and what it's tuned for. The file is sliced as it is and
 // with its tuning put back to Bambu's default process for the printer; the two are compared.
-import { fmtTime, fmtDelta } from "./charts.js";
-import { escapeHtml as esc, latest, pollEvery, safeColor, seg, withButton } from "./shared.js";
+import { compareWithCurrent, COST_UNIT, escapeHtml as esc, fmtDelta, fmtGrams, fmtTime, latest, pollEvery, qualityTable, safeColor, seg, withButton } from "./shared.js";
 
 const ui = { data: null, plate: null, sig: null, keptOpen: false, qualityOpen: false };
 const requests = latest();  // only the newest answer draws: never another plate's overview under this plate
@@ -9,16 +8,10 @@ const $ = (id) => document.getElementById(id);
 
 const GOALS = {
   time_s: { label: "Print time", noun: "speed", value: (v) => fmtTime(v) },
-  grams: { label: "Weight", noun: "less plastic", value: (v) => `${v.toFixed(2)} g` },
-  cost: { label: "Filament cost", noun: "lower cost", value: (v) => v.toFixed(2) },
+  grams: { label: "Weight", noun: "less plastic", value: (v) => fmtGrams(v) },
+  cost: { label: `Filament cost (${COST_UNIT})`, noun: "lower cost", value: (v) => v.toFixed(2) },
   stiffness: { label: "Strength (flat-part proxy)", noun: "strength", value: (v) => `${v.toFixed(1)}%` },
   quality: { label: "Quality (proxy)", noun: "quality", value: (v) => `${v.toFixed(1)}%` },
-};
-const ASPECTS = {
-  slopes: { label: "Steps on slopes", show: (a) => `${a.step_um.toFixed(0)} µm` },
-  walls: { label: "Outer walls", show: (a) => `${a.speed.toFixed(0)} mm/s` },
-  air: { label: "Over air (overhangs, bridges)", show: (a) => `${a.speed.toFixed(0)} mm/s` },
-  top: { label: "Top surface", show: (a) => `${a.speed.toFixed(0)} mm/s` + (a.solid_layers != null ? `, ${a.solid_layers} solid layers` : "") },
 };
 const KEY_SETTINGS = [
   ["layer_height", "Layer height"], ["wall_loops", "Wall loops"], ["top_shell_layers", "Top shells"],
@@ -75,7 +68,7 @@ function draw(app) {
   ui.sig = sig;
   $("ov").innerHTML = recordWarning(d) + verdictCard(d) + aboutFile(d) + differences(d) + kept(d);
   const cmp = $("ov-compare");
-  if (cmp) cmp.onclick = () => withButton(cmp, () => compare(app, d.comparison.ref_run));
+  if (cmp) cmp.onclick = () => withButton(cmp, () => compareWithCurrent(app, d.comparison.ref_run));
   const go = $("ov-explain");
   if (go) go.onclick = () => withButton(go, async () => {
     const plate = app.state.plate;
@@ -137,7 +130,7 @@ function verdictCard(d) {
   }
   const v = c.verdict;
   const order = Object.keys(GOALS).filter((g) => v[g]);
-  const size = (g) => (g === "stiffness" || g === "quality" ? Math.abs(v[g].change) : Math.abs(v[g].change));
+  const size = (g) => Math.abs(v[g].change);
   const better = order.filter((g) => v[g].is === "better").sort((a, b) => size(b) - size(a));
   const worse = order.filter((g) => v[g].is === "worse").sort((a, b) => size(b) - size(a));
   const same = order.filter((g) => v[g].is === "same");
@@ -147,30 +140,17 @@ function verdictCard(d) {
   const title = titled.length ? `Tuned for ${joinWords(titled.map((g) => GOALS[g].noun))}`
     : worse.length || better.length ? "Changed from the default, with no clear gain" : "Prints much like Bambu's default";
   const parts = [...better, ...worse, ...same].filter((g) => g !== "cost" || v[g].is !== "same").map((g) => phrase(g, v[g]));
-  const stats = order.map((g) => `<div class="opt-stat"><div class="label">${GOALS[g].label}</div>
+  const stats = order.map((g) => `<div class="opt-stat"><div class="label">${esc(GOALS[g].label)}</div>
       <div class="value">${GOALS[g].value(v[g].now)} <span class="muted ov-vs">vs ${GOALS[g].value(v[g].default)}</span></div>
       <div class="delta ${v[g].is === "better" ? "good" : v[g].is === "worse" ? "bad" : ""}">${v[g].is === "same" ? "about the same" : change(g, v[g])}</div></div>`).join("");
   return `<section class="opt-card ov-verdict">
     <h2>${title}</h2>
     <p>Against ${ref}, Bambu's default for this printer, with the same model, supports and filament: ${esc(joinWords(parts))}.</p>
     <div class="opt-stats">${stats}</div>
-    ${qualityTable(c.quality)}
+    ${qualityTable(c.quality, { first: { key: "then", title: "This file" }, second: { key: "now", title: "Default" }, score: "vs default", open: ui.qualityOpen })}
     <div class="d-actions"><button type="button" class="primary" id="ov-compare">Compare with the default, layer by layer</button></div>
     <p class="muted small">Both measured by slicing. Within 2% (or 2 points for the proxies) counts as about the same. Strength and quality are proxies worked out from the toolpaths.</p>
   </section>`;
-}
-
-function qualityTable(q) {
-  if (!q || !q.aspects) return "";
-  const rows = Object.entries(q.aspects).filter(([k]) => ASPECTS[k]).sort((a, b) => b[1].weight - a[1].weight).map(([k, a]) => {
-    const meta = ASPECTS[k];
-    const now = meta.show(a.then), def = meta.show(a.now);  // the file is "then" against the default
-    const dd = a.score - 100;
-    return `<tr><td>${esc(meta.label)}</td><td class="num">${(100 * a.weight).toFixed(0)}%</td><td>${esc(now)}</td><td>${now === def ? '<span class="muted">same</span>' : esc(def)}</td>
-      <td class="num ${Math.abs(dd) < 0.5 ? "" : dd > 0 ? "good" : "bad"}">${Math.abs(dd) < 0.5 ? "same" : `${a.score.toFixed(0)}%`}</td></tr>`;
-  }).join("");
-  return `<details class="opt-quality" ${ui.qualityOpen ? "open" : ""}><summary class="small">Quality aspects</summary>
-    <table class="table opt-qtable"><tr><th>Aspect</th><th class="num">Counts</th><th>This file</th><th>Default</th><th class="num">vs default</th></tr>${rows}</table></details>`;
 }
 
 // ---- what the file is -----------------------------------------------------------------------
@@ -192,7 +172,7 @@ function aboutFile(d) {
     ["On this plate", objs || "–"],
     ...KEY_SETTINGS.filter(([k]) => ch.settings[k] != null).map(([k, l]) => [l, esc(ch.settings[k])]),
     ...(special.length ? [["Special", special.join(", ")]] : []),
-    ...(g ? [["Sliced", `${fmtTime(g.time_s)}, ${g.grams.toFixed(2)} g`]] : []),
+    ...(g ? [["Sliced", `${fmtTime(g.time_s)}, ${fmtGrams(g.grams)}`]] : []),
   ];
   return `<section class="ov-about"><h3>This file</h3><dl class="ov-facts">${rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("")}</dl></section>`;
 }
@@ -255,16 +235,6 @@ function kept(d) {
   return `<details class="ov-kept opt-skipped" ${ui.keptOpen ? "open" : ""}><summary class="muted small">Kept as the file has them (${rows.length})</summary>
     <p class="muted small">Supports, bed adhesion, the prime tower, special modes, which filament prints what, material facts and the printer's own settings are how this model has to be printed, so the default keeps them too.</p>
     <ul class="small">${rows.map((r) => `<li>${esc(r.name)}${r.scope !== "print-wide" ? ` <span class="muted">(${esc(r.where)})</span>` : ""}: ${esc(r.now)}${r.default != null ? ` <span class="muted">(default ${esc(r.default)})</span>` : ""}</li>`).join("")}</ul></details>`;
-}
-
-async function compare(app, runId) {
-  await app.api(`runs/${seg(runId)}/pin`, { method: "POST", body: { pinned: true } });
-  await app.poll();
-  const base = app.state.runs.find((r) => r.plate === app.state.plate && r.kind === "baseline");
-  app.state.A = base ? base.id : app.state.A;
-  app.state.B = runId;
-  app.renderRuns();
-  app.switchTab("layers");
 }
 
 if (window.slicerApp) start(window.slicerApp);

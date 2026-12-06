@@ -139,3 +139,113 @@ if (typeof document !== "undefined" && document.addEventListener) {
   document.addEventListener("mouseout", rearm);
   document.addEventListener("focusout", rearm);
 }
+
+// ---- numbers as the page writes them -------------------------------------------------------
+
+export function fmtTime(s) {
+  if (s == null || !isFinite(s)) return "–";
+  const t = Math.round(s);
+  const h = Math.floor(t / 3600), m = Math.floor((t % 3600) / 60), sec = t % 60;
+  if (h) return `${h}h${String(m).padStart(2, "0")}m${String(sec).padStart(2, "0")}s`;
+  if (m) return `${m}m${String(sec).padStart(2, "0")}s`;
+  return `${sec}s`;
+}
+
+export function fmtDelta(s) {
+  if (Math.abs(s) < 0.5) return "same";
+  return (s < 0 ? "−" : "+") + fmtTime(Math.abs(s));
+}
+
+export const fmtGrams = (v) => (v == null || !isFinite(v) ? "–" : `${v.toFixed(2)} g`);
+export const signed = (v, unit = "", digits = 2) => `${v < 0 ? "−" : "+"}${Math.abs(v).toFixed(digits)}${unit}`;
+
+// A difference as text and as good or bad. One rule everywhere: a difference smaller than what
+// is displayed reads "same" and has no color (never "+0.00 g" in red).
+// kind: time (s), grams, count, points (percentage points), cost.
+const SHOWN = { time: 0.5, grams: 0.005, count: 0.5, points: 0.05, cost: 0.005 };
+export function delta(kind, d, better = "lower") {
+  if (d == null || !isFinite(d) || Math.abs(d) < (SHOWN[kind] ?? 0.005)) return { text: "same", cls: "", same: true };
+  const text = kind === "time" ? fmtDelta(d) : kind === "grams" ? signed(d, " g") : kind === "count" ? signed(d, "", 0)
+    : kind === "points" ? signed(d, " pt", 1) : signed(d);
+  return { text, cls: (better === "higher" ? d > 0 : d < 0) ? "good" : "bad", same: false };
+}
+
+// ---- goals -------------------------------------------------------------------------------
+
+const GOAL_KIND = { time_s: "time", near_cap_s: "time", grams: "grams", stiffness: "points", quality: "points", cost: "cost" };
+
+// Filament cost has no currency of its own: it is the weight times the price per kg set for the
+// filament in the slicer, so it is in whatever currency that price was typed in.
+export const COST_UNIT = "in the currency of the filament's price per kg in the slicer";
+
+export function goalValue(goal, v) {
+  if (v == null) return "–";
+  if (goal === "time_s" || goal === "near_cap_s") return fmtTime(v);
+  if (goal === "grams") return fmtGrams(v);
+  if (goal === "stiffness" || goal === "quality") return `${v.toFixed(1)}%`;
+  if (goal === "cost") return v.toFixed(2);
+  return escapeHtml(v);
+}
+
+export const goalDelta = (goal, d, better = "lower") => delta(GOAL_KIND[goal] || "cost", d, better);
+
+// A goal's name as people read it: the flat-part proxy is "Strength" on every tab, and the cost
+// says what it is counted in.
+export function goalLabel(goal, meta = {}) {
+  if (goal === "stiffness") return "Strength (flat-part proxy)";
+  if (goal === "cost") return `${meta.label || "Filament cost"} (${COST_UNIT})`;
+  return meta.label || goal;
+}
+
+// "2h30m", "2:30" or "150m" as seconds; null when it is none of these
+export function parseHM(text) {
+  const m = String(text).trim().match(/^(\d+)\s*h\s*(\d+)?\s*m?$|^(\d+):(\d{1,2})$|^(\d+)\s*m(in)?$/i);
+  if (!m) return null;
+  if (m[1] != null) return (+m[1]) * 3600 + (+(m[2] || 0)) * 60;
+  if (m[3] != null) return (+m[3]) * 3600 + (+m[4]) * 60;
+  return (+m[5]) * 60;
+}
+
+// ---- runs --------------------------------------------------------------------------------
+
+// The plate's current-settings run (the one everything is compared with)
+export const baselineOf = (app, plate = app.state.plate) => app.state.runs.find((r) => r.plate === plate && r.kind === "baseline");
+
+// "Compare with current, layer by layer": keep the run listed (pin), show the current settings
+// as A and the run as B, and open the Layers tab. `also` sets more of the view first.
+export async function compareWithCurrent(app, runId, also = null) {
+  await app.api(`runs/${seg(runId)}/pin`, { method: "POST", body: { pinned: true } });
+  await app.poll();
+  const base = baselineOf(app);
+  app.state.A = base ? base.id : app.state.A;
+  app.state.B = runId;
+  if (also) also();
+  app.renderRuns();
+  app.switchTab("layers");
+  window.scrollTo(0, 0);
+}
+
+// ---- the quality figure's aspects (quality.py) -----------------------------------------------
+
+export const ASPECTS = {
+  slopes: { label: "Steps on slopes", show: (a) => `${a.step_um.toFixed(0)} µm` },
+  walls: { label: "Outer walls", show: (a) => `${a.speed.toFixed(0)} mm/s` },
+  air: { label: "Over air (overhangs, bridges)", show: (a) => `${a.speed.toFixed(0)} mm/s` },
+  top: { label: "Top surface", show: (a) => `${a.speed.toFixed(0)} mm/s` + (a.solid_layers != null ? `, ${a.solid_layers} solid layers` : "") },
+};
+
+// Each aspect in two states and its score. `first` and `second` say which state goes in which
+// column ("now" / "then" as quality.score names them) and what the columns are called.
+export function qualityTable(q, { first, second, score, open = false, note = "" }) {
+  if (!q || !q.aspects) return "";
+  const rows = Object.entries(q.aspects).filter(([k]) => ASPECTS[k]).sort((a, b) => b[1].weight - a[1].weight).map(([k, a]) => {
+    const one = ASPECTS[k].show(a[first.key]), two = ASPECTS[k].show(a[second.key]);
+    const d = a.score - 100;
+    return `<tr><td>${escapeHtml(ASPECTS[k].label)}</td><td class="num">${(100 * a.weight).toFixed(0)}%</td><td>${escapeHtml(one)}</td>
+      <td>${one === two ? '<span class="muted">same</span>' : escapeHtml(two)}</td>
+      <td class="num ${Math.abs(d) < 0.5 ? "" : d > 0 ? "good" : "bad"}">${Math.abs(d) < 0.5 ? "same" : `${a.score.toFixed(0)}%`}</td></tr>`;
+  }).join("");
+  return `<details class="opt-quality" ${open ? "open" : ""}><summary class="small">Quality aspects</summary>
+    <table class="table opt-qtable"><tr><th>Aspect</th><th class="num">Counts</th><th>${escapeHtml(first.title)}</th><th>${escapeHtml(second.title)}</th><th class="num">${escapeHtml(score)}</th></tr>${rows}</table>
+    <p class="muted small">"Counts" is each aspect's share of the measured surface: how much it weighs in the quality figure.${note ? " " + note : ""}</p></details>`;
+}

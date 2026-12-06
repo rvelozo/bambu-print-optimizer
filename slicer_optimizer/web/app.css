@@ -492,3 +492,4 @@ input.num { width: 72px; }
   .home { padding: 16px 16px 40px; }
 }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+.unit-note { display: block; font-size: 11px; color: var(--muted); font-weight: 400; }

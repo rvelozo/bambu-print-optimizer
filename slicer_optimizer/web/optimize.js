@@ -1,20 +1,12 @@
 // The Optimize tab: say what should improve, the tool picks the settings, slices
 // them for real (each alone, then combinations of what helped) and recommends one.
-import { fmtTime, fmtDelta } from "./charts.js";
-import { escapeHtml as esc, latest, pollEvery, roving, seg, setRoving, term, withButton } from "./shared.js";
+import { baselineOf, compareWithCurrent, escapeHtml as esc, fmtTime, goalDelta, goalLabel, goalValue, COST_UNIT, latest, parseHM, pollEvery, qualityTable, roving, seg,
+  setRoving, term, withButton } from "./shared.js";
 
 const LEVELS = [["Off", 0], ["A little", 1], ["Some", 3], ["A lot", 6]];
 const BUDGETS = [["About 10 minutes", 600], ["About 30 minutes", 1800], ["About an hour", 3600], ["About 3 hours", 10800]];
 const ORDER = ["time_s", "grams", "stiffness", "quality", "cost", "near_cap_s"];
 const BEST = { time_s: "Fastest", grams: "Lightest", stiffness: "Strongest", quality: "Best quality", cost: "Cheapest", near_cap_s: "Most flow headroom" };
-// quality aspects, as quality.py measures them
-const ASPECTS = {
-  slopes: { label: "Steps on slopes", show: (a) => `${a.step_um.toFixed(0)} µm` },
-  walls: { label: "Outer walls", show: (a) => `${a.speed.toFixed(0)} mm/s` },
-  air: { label: "Over air (overhangs, bridges)", show: (a) => `${a.speed.toFixed(0)} mm/s` },
-  top: { label: "Top surface", show: (a) => `${a.speed.toFixed(0)} mm/s` + (a.solid_layers != null ? `, ${a.solid_layers} solid layers` : "") },
-};
-
 const ui = {
   goals: null, plate: null, list: [], selected: null, shown: null,
   weights: { time_s: 3, grams: 3, stiffness: 3, quality: 0, cost: 0, near_cap_s: 0 },
@@ -26,41 +18,16 @@ const $ = (id) => document.getElementById(id);
 // only the newest answer of each kind draws: never another plate's preview or results under this plate
 const previews = latest(), refreshes = latest();
 
-function value(goal, v) {
-  if (v == null) return "–";
-  if (goal === "time_s" || goal === "near_cap_s") return fmtTime(v);
-  if (goal === "grams") return `${v.toFixed(2)} g`;
-  if (goal === "stiffness" || goal === "quality") return `${v.toFixed(1)}%`;
-  if (goal === "cost") return v.toFixed(2);
-  return esc(v);
-}
-
-function delta(goal, d) {
-  const better = ui.goals[goal]?.better || "lower";
-  const shown = { time_s: 0.5, near_cap_s: 0.5, grams: 0.005, cost: 0.005, stiffness: 0.05, quality: 0.05 }[goal] ?? 0.005;
-  if (d == null || Math.abs(d) < shown) return { text: "same", cls: "" };  // below what's displayed
-  const good = better === "higher" ? d > 0 : d < 0;
-  const sign = d < 0 ? "−" : "+";
-  const text = goal === "time_s" || goal === "near_cap_s" ? fmtDelta(d)
-    : goal === "grams" ? `${sign}${Math.abs(d).toFixed(2)} g`
-    : goal === "stiffness" || goal === "quality" ? `${sign}${Math.abs(d).toFixed(1)} pt` : `${sign}${Math.abs(d).toFixed(2)}`;
-  return { text, cls: good ? "good" : "bad" };
-}
+// a goal's value as a chip or a list writes it: the cost says it is one
+const value = (goal, v) => (goal === "cost" && v != null ? `cost ${goalValue(goal, v)}` : goalValue(goal, v));
+const delta = (goal, d) => goalDelta(goal, d, ui.goals[goal]?.better || "lower");
 
 function pct(d, base) {
   if (d == null || !base) return "";
   return ` (${d < 0 ? "−" : "+"}${Math.abs((100 * d) / base).toFixed(0)}%)`;
 }
 
-function parseHM(text) {
-  const m = String(text).trim().match(/^(\d+)\s*h\s*(\d+)?\s*m?$|^(\d+):(\d{1,2})$|^(\d+)\s*m(in)?$/i);
-  if (!m) return null;
-  if (m[1] != null) return (+m[1]) * 3600 + (+(m[2] || 0)) * 60;
-  if (m[3] != null) return (+m[3]) * 3600 + (+m[4]) * 60;
-  return (+m[5]) * 60;
-}
-
-const baseline = (app) => app.state.runs.find((r) => r.plate === app.state.plate && r.kind === "baseline");
+const baseline = (app) => baselineOf(app);
 const activeWeights = () => Object.fromEntries(Object.entries(ui.weights).filter(([, w]) => w > 0));
 
 function limitsBody() {
@@ -94,7 +61,7 @@ function start(app) {
           <label class="field inline"><span>Finish within</span><input type="text" id="opt-maxtime" class="num" placeholder="2h30m"></label>
           <label class="field inline"><span>No heavier than</span><input type="text" id="opt-maxgrams" class="num" inputmode="decimal" placeholder="g"> g</label>
         </div>
-        <details class="opt-allowed" id="opt-allowed-box">
+        <details class="opt-allowed">
           <summary id="opt-allowed-sum">Settings it may change</summary>
           <div id="opt-allowed"></div>
         </details>
@@ -162,7 +129,7 @@ function renderGoals(app) {
     const meta = ui.goals[g];
     const unavailable = bg && bg[g] == null;
     const proxy = meta.source === "proxy" ? `<span class="tag">proxy</span>` : "";
-    const now = !bg ? "" : g === "quality" ? "100% is as good as now" : `now ${value(g, bg[g])}`;
+    const now = !bg ? "" : g === "quality" ? "100% is as good as now" : `now ${goalValue(g, bg[g])}${g === "cost" ? `, ${COST_UNIT}` : ""}`;
     const levels = LEVELS.map(([l, w]) => `<button type="button" role="radio" aria-checked="${ui.weights[g] === w}" data-goal="${esc(g)}" data-w="${w}" ${unavailable ? "disabled" : ""}>${l}</button>`).join("");
     return `<div class="opt-goal">
       <div class="opt-goal-name"><strong>${term(meta.want, meta.explain)}</strong> ${proxy}<span class="muted small">${unavailable ? "can't be measured on this part" : esc(now)}</span></div>
@@ -385,7 +352,7 @@ function renderResult(app) {
   let html = progress(o);
   if (o.error) html += `<p class="error">${esc(o.error)}</p>`;
   if (ui.rerankNote) html += `<p class="opt-rerank-note" role="status">${esc(ui.rerankNote)}</p>`;
-  if (o.pick) html += recommendation(o, o.pick, chosen);
+  if (o.pick) html += recommendation(o, chosen);
   else if (o.status === "done" && o.counts.done) html += `<p>No sliced candidate meets your limits. Loosen a limit and re-rank, or start again with more settings.</p>`;
   html += alternatives(o, chosen);
   html += effectsTable(o, chosen);
@@ -398,17 +365,20 @@ function renderResult(app) {
   for (const b of box.querySelectorAll("[data-alt]")) b.onclick = () => { ui.altPick = b.dataset.alt || null; renderResult(app); };
   const shownRun = currentPick(o);
   const cmp = box.querySelector("#opt-compare"), save = box.querySelector("#opt-save");
-  if (cmp && shownRun) cmp.onclick = () => withButton(cmp, () => compare(app, shownRun.run_id));
+  if (cmp && shownRun) cmp.onclick = () => withButton(cmp, () => compareWithCurrent(app, shownRun.run_id));
   if (save && shownRun) save.onclick = () => withButton(save, async () => {
     await app.poll();
     const run = app.state.runs.find((r) => r.id === shownRun.run_id) || { id: shownRun.run_id, label: shownRun.label };
     await app.saveRun(run);
   });
-  for (const b of box.querySelectorAll("[data-act]")) b.onclick = () => withButton(b, async () => {
+  for (const b of box.querySelectorAll("[data-act]")) b.onclick = () => {
+    if (b.dataset.act === "delete" && !window.confirm("Delete this optimization? Its slices stay in the cache, so running it again is quick.")) return;
+    return withButton(b, async () => {
     await app.api(`optimize/${seg(o.id)}/${seg(b.dataset.act)}`, { method: b.dataset.act === "delete" ? "DELETE" : "POST" });
-    if (b.dataset.act === "delete") ui.selected = null;
-    await refresh(app);
-  });
+      if (b.dataset.act === "delete") ui.selected = null;
+      await refresh(app);
+    });
+  };
   onPriorities(app);
 }
 
@@ -466,15 +436,15 @@ function currentPick(o) {
   return o.pick;
 }
 
-function recommendation(o, _pick, chosen) {
+function recommendation(o, chosen) {
   const p = currentPick(o);
   const isPick = !ui.altPick;
   const goals = [...new Set([...chosen, "time_s", "grams", "quality"])].filter((g) => p.goals[g] != null);
   const rows = goals.map((g) => {
     const d = p.deltas[g];
     const dd = delta(g, d);
-    return `<div class="opt-stat"><div class="label">${esc(ui.goals[g].label)}</div>
-      <div class="value"><span class="muted">${value(g, o.base_goals[g])}</span> → ${value(g, p.goals[g])}</div>
+    return `<div class="opt-stat"><div class="label">${esc(goalLabel(g, ui.goals[g]))}</div>
+      <div class="value"><span class="muted">${goalValue(g, o.base_goals[g])}</span> → ${goalValue(g, p.goals[g])}</div>
       <div class="delta ${dd.cls}">${dd.text}${dd.text !== "same" && g !== "stiffness" && g !== "quality" ? pct(d, o.base_goals[g]) : ""}</div></div>`;
   }).join("");
   const changes = p.changes.length ? `<ul class="opt-changes">` + p.changes.map((c) => {
@@ -487,30 +457,14 @@ function recommendation(o, _pick, chosen) {
   return `<section class="opt-card">
     <h2>${isPick ? (o.status === "done" ? "Recommended" : "Best so far") : esc(BEST[altGoal] || "Alternative")} for plate ${esc(o.plate)}</h2>
     <div class="opt-stats">${rows}</div>
-    ${qualityTable(p.quality)}
+    ${qualityTable(p.quality, { first: { key: "now", title: "Now" }, second: { key: "then", title: "These settings" }, score: "vs now", open: ui.qualityOpen !== false,
+      note: "Slower and finer is assumed to look better: steps on slopes are layer height times the slope; speeds are what the printer reaches after acceleration. Over air, each overhang class is compared with itself. A top surface also scores lower with fewer solid layers than now." })}
     ${changes}
     ${p.changes.length ? `<div class="d-actions">
       <button type="button" class="primary" id="opt-compare">Compare with current, layer by layer</button>
       <button type="button" class="ghost" id="opt-save">Save as .3mf</button></div>` : ""}
     <p class="muted small">Measured by slicing. Strength and quality are proxies worked out from the toolpaths, not measurements of a print: print a test piece first.</p>
   </section>`;
-}
-
-// What the quality figure is made of: each aspect now and with these settings.
-function qualityTable(q) {
-  if (!q || !q.aspects) return "";
-  const rows = Object.entries(q.aspects).filter(([k]) => ASPECTS[k]).sort((a, b) => b[1].weight - a[1].weight).map(([k, a]) => {
-    const meta = ASPECTS[k];
-    const now = meta.show(a.now), then = meta.show(a.then);
-    const d = a.score - 100;
-    const cls = Math.abs(d) < 0.5 ? "" : d > 0 ? "good" : "bad";
-    return `<tr><td>${esc(meta.label)}</td><td class="num">${(100 * a.weight).toFixed(0)}%</td><td>${esc(now)}</td>
-      <td>${now === then ? '<span class="muted">same</span>' : esc(then)}</td>
-      <td class="num ${cls}">${Math.abs(d) < 0.5 ? "same" : `${a.score.toFixed(0)}%`}</td></tr>`;
-  }).join("");
-  return `<details class="opt-quality" ${ui.qualityOpen === false ? "" : "open"}><summary class="small">Quality aspects</summary>
-    <table class="table opt-qtable"><tr><th>Aspect</th><th class="num">Counts</th><th>Now</th><th>These settings</th><th class="num">vs now</th></tr>${rows}</table>
-    <p class="muted small">"Counts" is each aspect's share of the measured surface: how much it weighs in the quality figure. Slower and finer is assumed to look better: steps on slopes are layer height times the slope; speeds are what the printer reaches after acceleration. Over air, each overhang class is compared with itself. A top surface also scores lower with fewer solid layers than now.</p></details>`;
 }
 
 function alternatives(o, chosen) {
@@ -541,7 +495,7 @@ function effectsTable(o, chosen) {
   if (!rows.length) return "";
   const limited = o.limits && o.limits.quality_pct != null ? ["quality"] : [];
   const goals = [...new Set(["time_s", ...chosen, ...limited])].filter((g) => o.base_goals[g] != null);
-  const head = `<tr><th>Setting</th><th>Value</th>${goals.map((g) => `<th>${esc(ui.goals[g].label.replace(/ \(.*\)$/, ""))}</th>`).join("")}</tr>`;
+  const head = `<tr><th>Setting</th><th>Value</th>${goals.map((g) => `<th>${esc(g === "cost" ? goalLabel(g, ui.goals[g]) : goalLabel(g, ui.goals[g]).replace(/ \(.*\)$/, ""))}</th>`).join("")}</tr>`;
   const body = rows.map((e) => e.values.filter((v) => v.measured).map((v, i, arr) => {
     const cells = goals.map((g) => {
       const dd = delta(g, v.deltas[g]);
@@ -559,16 +513,6 @@ function notTried(o) {
   if (!o.skipped || !o.skipped.length) return "";
   return `<details class="opt-skipped" ${ui.skippedOpen ? "open" : ""}><summary class="muted small">Not tried (${o.skipped.length})</summary><ul class="small">` +
     o.skipped.map((s) => `<li>${esc(s.label)}: <span class="muted">${esc(s.why)}</span></li>`).join("") + `</ul></details>`;
-}
-
-async function compare(app, runId) {
-  await app.api(`runs/${seg(runId)}/pin`, { method: "POST", body: { pinned: true } });
-  await app.poll();
-  const base = baseline(app);
-  app.state.A = base ? base.id : app.state.A;
-  app.state.B = runId;
-  app.renderRuns();
-  app.switchTab("layers");
 }
 
 if (window.slicerApp) start(window.slicerApp);

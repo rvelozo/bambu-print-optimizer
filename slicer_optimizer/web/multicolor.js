@@ -1,8 +1,7 @@
 // The Colors tab, for plates printed in several filaments: where each filament's plastic goes,
 // what can be changed to spend less of it (measured by real slices), and a recommendation
 // limited to what test prints on this printer have shown to look right.
-import { fmtTime, fmtDelta } from "./charts.js";
-import { escapeHtml as esc, keepFocus, latest, pollEvery, rebaseNote, roving, safeColor, seg, setRoving, term as explained, withButton } from "./shared.js";
+import { baselineOf, compareWithCurrent, delta, escapeHtml as esc, fmtGrams as g2, fmtTime, keepFocus, latest, pollEvery, rebaseNote, roving, safeColor, seg, setRoving, signed, term as explained, withButton } from "./shared.js";
 
 const DEPTH = "mmu_segmented_region_max_width", CORE = "@base_filament", PRIME = "prime_volume";
 const INTERLOCK = "mmu_segmented_region_interlocking_depth", WALLS = "wipe_tower_wall_type", TOWER = "enable_prime_tower";
@@ -29,17 +28,16 @@ const term = (word, shown = word) => explained(shown, WORDS[word]);
 
 // ---- small formatting helpers -----------------------------------------------------------
 
-const g2 = (v) => (v == null ? "–" : `${v.toFixed(2)} g`);
-const signed = (v, unit, digits = 2) => `${v < 0 ? "−" : "+"}${Math.abs(v).toFixed(digits)}${unit}`;
 const pct = (part, whole) => (whole ? `${Math.round((100 * part) / whole)}%` : "–");
 
+// A difference from the current settings: "same" below what is shown, muted when it is inside
+// the slicer's repeat noise, else good (less) or bad (more).
 function deltaHtml(d, kind, small) {
   if (d == null) return "";
-  const shown = kind === "time" ? 0.5 : kind === "count" ? 0.5 : 0.005;
-  if (Math.abs(d) < shown) return `<span class="muted">same</span>`;
-  const text = kind === "time" ? fmtDelta(d) : kind === "count" ? signed(d, "", 0) : signed(d, " g");
-  if (small) return `<span class="muted">${text} (within the slicer's repeat noise)</span>`;
-  return `<span class="${d < 0 ? "good" : "bad"}">${text}</span>`;
+  const dd = delta(kind === "g" ? "grams" : kind, d);
+  if (dd.same) return `<span class="muted">same</span>`;
+  if (small) return `<span class="muted">${dd.text} (within the slicer's repeat noise)</span>`;
+  return `<span class="${dd.cls}">${dd.text}</span>`;
 }
 
 function filaments(app) {
@@ -69,7 +67,7 @@ function valueLabel(app, key, v) {
   return esc(v);
 }
 
-const baseline = (app) => app.state.runs.find((r) => r.plate === app.state.plate && r.kind === "baseline");
+const baseline = (app) => baselineOf(app);
 const usable = (r) => r && r.status === "done" && r.metrics;
 
 // ---- layout -------------------------------------------------------------------------------
@@ -438,7 +436,7 @@ function picture(app, key, effects, base) {
     const bm = base && base.metrics;
     const best = effects.filter((e) => e.measured).sort((a, b) => a.goals.grams - b.goals.grams)[0];
     if (bm && best) return towerBars([["now", bm.part_g, bm.tower_g], [`${best.value} mm³`, best.goals.part_g, best.goals.tower_g]], core);
-    return `${towerSvg(surf.concat([core]))}<figcaption class="mc-cap">Each ${"tool change"} primes the new filament on the tower</figcaption>`;
+    return `${towerSvg(surf.concat([core]))}<figcaption class="mc-cap">Each tool change primes the new filament on the tower</figcaption>`;
   }
   if (key === INTERLOCK) return `${interlockSvg(surf[0] || "#eee", core)}<figcaption class="mc-cap">A cut through the wall: the skin alternates between two depths</figcaption>`;
   if (key === WALLS) return `${wallsSvg(core)}<figcaption class="mc-cap">The tower from above: ribbed and plain</figcaption>`;
@@ -708,19 +706,14 @@ function resultCard(app, r, bm, title, primary, note = "") {
     <p class="muted small">Measured by slicing. The saved file is byte for byte the one that was sliced.</p></section>`;
 }
 
-async function compare(app, runId) {
-  await app.api(`runs/${seg(runId)}/pin`, { method: "POST", body: { pinned: true } });
-  await app.poll();
-  const base = baseline(app);
-  app.state.A = base ? base.id : app.state.A;
-  app.state.B = runId;
-  app.state.colorBy = "filament";
-  if (ui.thumbLayer) app.state.layer = ui.thumbLayer;  // the layer the color depth picture shows
-  const mode = document.getElementById("color-mode");
-  if (mode) mode.value = "filament";
-  app.renderRuns();
-  app.switchTab("layers");
-  window.scrollTo(0, 0);
+// The comparison opens colored by filament, on the layer the color depth picture shows.
+function compare(app, runId) {
+  return compareWithCurrent(app, runId, () => {
+    app.state.colorBy = "filament";
+    if (ui.thumbLayer) app.state.layer = ui.thumbLayer;
+    const mode = document.getElementById("color-mode");
+    if (mode) mode.value = "filament";
+  });
 }
 
 // ---- 4. test prints ---------------------------------------------------------------------

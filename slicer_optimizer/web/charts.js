@@ -1,5 +1,7 @@
 // Small SVG charts: per-layer bars with an optional B line, per-layer lines, and
 // grouped horizontal bars. No dependencies.
+import { fmtTime } from "./shared.js";
+
 const NS = "http://www.w3.org/2000/svg";
 
 function el(tag, attrs = {}, parent) {
@@ -7,20 +9,6 @@ function el(tag, attrs = {}, parent) {
   for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
   if (parent) parent.appendChild(e);
   return e;
-}
-
-export function fmtTime(s) {
-  if (s == null || !isFinite(s)) return "–";
-  const t = Math.round(s);
-  const h = Math.floor(t / 3600), m = Math.floor((t % 3600) / 60), sec = t % 60;
-  if (h) return `${h}h${String(m).padStart(2, "0")}m${String(sec).padStart(2, "0")}s`;
-  if (m) return `${m}m${String(sec).padStart(2, "0")}s`;
-  return `${sec}s`;
-}
-
-export function fmtDelta(s) {
-  if (Math.abs(s) < 0.5) return "same";
-  return (s < 0 ? "−" : "+") + fmtTime(Math.abs(s));
 }
 
 // Reading a per-layer chart without a pointer: the chart takes focus, Left and Right (Home, End)
@@ -62,7 +50,7 @@ function timeStep(max) {
   return 7200;
 }
 
-// Bars per layer for A, a step line for B. opts: {a, b, labels, onPick, tip, selected, time}
+// Bars per layer for A, a step line for B. opts: {a, b, labels, onPick, tip, selected, time, aria}
 export function layerBars(container, opts) {
   container.innerHTML = "";
   const n = opts.a.length;
@@ -79,7 +67,7 @@ export function layerBars(container, opts) {
   for (let v = 0; v <= top + 1e-9; v += step) {
     el("line", { x1: m.l, x2: m.l + iw, y1: y(v), y2: y(v), class: "axis" }, svg);
     const t = el("text", { x: m.l - 6, y: y(v) + 4, "text-anchor": "end" }, svg);
-    t.textContent = opts.time ? fmtTime(v) : (opts.fmt ? opts.fmt(v) : String(+v.toFixed(2)));
+    t.textContent = opts.time ? fmtTime(v) : String(+v.toFixed(2));
   }
   const tickEvery = Math.max(1, Math.ceil(n / 12));
   for (let i = 0; i < n; i += tickEvery) {
@@ -89,7 +77,7 @@ export function layerBars(container, opts) {
   const bw = Math.max(1, iw / n - (n < 60 ? 2 : 0.5));
   for (let i = 0; i < n; i++) {
     el("rect", { x: x(i), y: y(opts.a[i]), width: bw, height: Math.max(0, ih + m.t - y(opts.a[i])),
-                 fill: opts.colorA || "var(--a)", opacity: i === opts.selected ? 1 : 0.75 }, svg);
+                 fill: "var(--a)", opacity: i === opts.selected ? 1 : 0.75 }, svg);
   }
   if (opts.selected != null && opts.selected < n) {
     // the layer open in the Layers view: a marker under the axis, not a recolored bar
@@ -100,9 +88,6 @@ export function layerBars(container, opts) {
     let d = "";
     for (let i = 0; i < n; i++) d += `${i ? "L" : "M"}${x(i)},${y(opts.b[i] || 0)}H${x(i + 1)}`;
     el("path", { d, fill: "none", stroke: "var(--b-line)", "stroke-width": 2 }, svg);
-  }
-  if (opts.cap != null) {
-    el("line", { x1: m.l, x2: m.l + iw, y1: y(opts.cap), y2: y(opts.cap), stroke: "var(--bad)", "stroke-dasharray": "4 3" }, svg);
   }
   const hit = el("rect", { x: m.l, y: m.t, width: iw, height: ih, fill: "transparent", style: "cursor:pointer" }, svg);
   const tip = document.getElementById("tooltip");

@@ -1,8 +1,9 @@
 import { LayerView, parseLayer } from "./layerview.js";
 import { featureColor, RAMP_CSS } from "./colors.js";
-import { layerBars, layerLines, featureBars, fmtTime, fmtDelta } from "./charts.js";
+import { layerBars, layerLines, featureBars } from "./charts.js";
 import { enableDrop, quitApp, STALE_NOTICE } from "./opener.js";
-import { appStopped, escapeHtml, latest, pollEvery, rebaseNote, roving, safeColor, seg, setRoving, withButton } from "./shared.js";
+import { appStopped, baselineOf, COST_UNIT, delta, escapeHtml, fmtDelta, fmtGrams, fmtTime, latest, pollEvery, rebaseNote, roving, safeColor, seg,
+  setRoving, withButton } from "./shared.js";
 import { findSetting, nameOf, openPicker, valueText } from "./settingpicker.js";
 
 const $ = (id) => document.getElementById(id);
@@ -77,17 +78,16 @@ function selectPlate(index) {
 const thumbnailUrl = (index, small = false) => `/api/p/${PID}/thumbnail/${seg(index)}${small ? "?size=small" : ""}`;
 
 const plateRuns = () => state.runs.filter((r) => r.plate === state.plate);
-const baselineRun = () => plateRuns().find((r) => r.kind === "baseline");
+const baselineRun = () => baselineOf({ state });
 const runById = (id) => state.runs.find((r) => r.id === id);
 
 // ---- runs ---------------------------------------------------------------------------
 
-function deltaSpan(v, base, fmt, unit = "") {
+// A run's difference from the current settings, in the runs list ("same" when it is below what is shown)
+function deltaSpan(v, base, kind) {
   if (base == null || v == null) return "";
-  const d = v - base;
-  if (Math.abs(d) < 0.005 && unit) return ` <span>same</span>`;
-  const cls = d < 0 ? "good" : "bad";
-  return ` <span class="${cls}">${unit ? (d < 0 ? "−" : "+") + Math.abs(d).toFixed(2) + unit : fmt(d)}</span>`;
+  const d = delta(kind, v - base);
+  return ` <span class="${d.cls}">${d.text}</span>`;
 }
 
 let runsSignature = "";
@@ -109,8 +109,8 @@ function renderRuns(force = true) {
     let numbers = "";
     if (r.status === "done" && m) {
       const bm = base && base.metrics && r.id !== base.id ? base.metrics : null;
-      numbers = `${fmtTime(m.total_s)}${bm ? deltaSpan(m.total_s, bm.total_s, fmtDelta) : ""}, ` +
-                `${m.grams.toFixed(2)} g${bm ? deltaSpan(m.grams, bm.grams, null, " g") : ""}`;
+      numbers = `${fmtTime(m.total_s)}${bm ? deltaSpan(m.total_s, bm.total_s, "time") : ""}, ` +
+                `${fmtGrams(m.grams)}${bm ? deltaSpan(m.grams, bm.grams, "grams") : ""}`;
       if (m.support_s > 0) numbers += `, <span class="bad">supports ${fmtTime(m.support_s)}</span>`;
       if (r.slicer_label) numbers += ` <span class="run-version" title="Sliced with ${escapeHtml(r.slicer_label)}">· ${escapeHtml(r.slicer_label)}</span>`;
     }
@@ -139,6 +139,7 @@ function renderRuns(force = true) {
     }));
     if (r.status === "error") actions.appendChild(actionButton("Try again", async () => { await api(`runs/${seg(r.id)}/retry`, { method: "POST" }); await poll(); }));
     if (r.kind === "trial") actions.appendChild(actionButton("Remove", async () => {
+      if (!window.confirm("Remove this run from the list? Its slice stays in the cache, so trying the same change again is quick.")) return;
       await api(`runs/${seg(r.id)}`, { method: "DELETE" });
       if (state.B === r.id) state.B = null;
       if (state.A === r.id) state.A = baselineRun()?.id;
@@ -345,19 +346,18 @@ function renderSummary() {
   if (a.status === "error") { box.innerHTML = `<p class="error">Plate ${escapeHtml(a.plate)} couldn't be sliced: ${escapeHtml(a.error || "the slicer gave no reason")}</p>`; return; }
   if (a.status !== "done") { box.innerHTML = `<p class="muted">Slicing plate ${escapeHtml(a.plate)}. Times and previews appear when it's done.</p>`; return; }
   const ma = a.metrics, mb = b && b.status === "done" ? b.metrics : null;
-  const d = (x, y, fmt, lowerIsBetter = true) => {
-    if (y == null) return null;
-    const diff = y - x;
-    if (Math.abs(diff) < 1e-9) return { cls: "", text: "same in B" };
-    return { cls: (diff < 0) === lowerIsBetter ? "good" : "bad", text: `B ${fmt(diff)}` };
+  // B against A: "same in B" when the difference is below what is displayed, never a colored zero
+  const d = (x, y, kind, more = "") => {
+    if (y == null || x == null) return null;
+    const dd = delta(kind, y - x);
+    return dd.same ? { cls: "", text: "same in B" } : { cls: dd.cls, text: `B ${dd.text}${more}` };
   };
-  const gfmt = (v) => `${v < 0 ? "−" : "+"}${Math.abs(v).toFixed(2)} g`;
-  const cfmt = (v) => `${v < 0 ? "−" : "+"}${Math.abs(v).toFixed(2)}`;
-  let html = stat("Print time", fmtTime(ma.total_s), mb && d(ma.total_s, mb.total_s, (v) => (Math.abs(v) <= Math.max(ma.tolerance_s || 0, mb.tolerance_s || 0) ? fmtDelta(v) + " (within noise)" : fmtDelta(v))), "a");
-  html += stat("Weight", `${ma.grams.toFixed(2)} g`, mb && d(ma.grams, mb.grams, gfmt));
-  if (ma.cost != null) html += stat("Filament cost", ma.cost.toFixed(2), mb && mb.cost != null && d(ma.cost, mb.cost, cfmt));
-  html += stat("Supports", ma.support_s ? fmtTime(ma.support_s) : "none", mb && d(ma.support_s, mb.support_s, fmtDelta));
-  if (ma.flow_cap) html += stat(`Time near the ${escapeHtml(ma.flow_cap)} mm³/s cap`, fmtTime(ma.near_cap_s), mb && d(ma.near_cap_s, mb.near_cap_s, fmtDelta));
+  const noise = mb && Math.abs(mb.total_s - ma.total_s) <= Math.max(ma.tolerance_s || 0, mb.tolerance_s || 0) ? " (within noise)" : "";
+  let html = stat("Print time", fmtTime(ma.total_s), mb && d(ma.total_s, mb.total_s, "time", noise), "a");
+  html += stat("Weight", fmtGrams(ma.grams), mb && d(ma.grams, mb.grams, "grams"));
+  if (ma.cost != null) html += stat(`Filament cost <span class="unit-note">${COST_UNIT}</span>`, ma.cost.toFixed(2), mb && mb.cost != null && d(ma.cost, mb.cost, "cost"));
+  html += stat("Supports", ma.support_s ? fmtTime(ma.support_s) : "none", mb && d(ma.support_s, mb.support_s, "time"));
+  if (ma.flow_cap) html += stat(`Time near the ${escapeHtml(ma.flow_cap)} mm³/s cap`, fmtTime(ma.near_cap_s), mb && d(ma.near_cap_s, mb.near_cap_s, "time"));
   if (mb) html += stat("B", fmtTime(mb.total_s), null, "b");
   for (const hook of summaryHooks) html += hook(state, a, b) || "";
   // sliced without bringing a preset up to date: said next to the numbers it concerns

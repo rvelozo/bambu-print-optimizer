@@ -1,6 +1,6 @@
 // The prints tab: log what really happened (time from the printer, weight from a
 // scale, outcome, issues, test pieces) and see how the slicer's estimates compare.
-import { fmtTime } from "./charts.js";
+import { fmtTime } from "./shared.js";
 import { escapeHtml as esc, seg, withButton } from "./shared.js";
 
 const ui = { data: null };

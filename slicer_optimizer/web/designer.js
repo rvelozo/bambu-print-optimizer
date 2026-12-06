@@ -1,7 +1,7 @@
 // The designer tab: pick settings to search, run them through the real slicer,
 // and choose a point on the Pareto front with importance sliders and limits.
-import { fmtTime, fmtDelta } from "./charts.js";
-import { escapeHtml as esc, keepFocus, latest, pollEvery, seg, term, withButton } from "./shared.js";
+import { baselineOf, compareWithCurrent, escapeHtml as esc, fmtDelta, fmtTime, goalDelta, goalLabel, goalValue, keepFocus, latest, parseHM, pollEvery, seg, term,
+  withButton } from "./shared.js";
 
 const NS = "http://www.w3.org/2000/svg";
 const svgEl = (tag, attrs = {}, parent) => {
@@ -18,31 +18,6 @@ const ui = {
   values: {}, listSig: null, resultsSig: null,
 };
 const requests = latest();  // only the newest list of searches draws: never another plate's under this plate
-
-function goalValue(goal, v) {
-  if (v == null) return "–";
-  if (goal === "time_s" || goal === "near_cap_s") return fmtTime(v);
-  if (goal === "grams") return `${v.toFixed(2)} g`;
-  if (goal === "stiffness" || goal === "quality") return `${v.toFixed(1)}%`;
-  if (goal === "cost") return v.toFixed(2);
-  return esc(v);
-}
-
-function goalDelta(goal, d, better) {
-  if (Math.abs(d) < 1e-9) return { text: "same", cls: "" };
-  const good = better === "higher" ? d > 0 : d < 0;
-  const text = goal === "time_s" || goal === "near_cap_s" ? fmtDelta(d) :
-    `${d < 0 ? "−" : "+"}${goal === "stiffness" || goal === "quality" ? Math.abs(d).toFixed(1) + " pt" : goal === "grams" ? Math.abs(d).toFixed(2) + " g" : Math.abs(d).toFixed(2)}`;
-  return { text, cls: good ? "good" : "bad" };
-}
-
-function parseHM(text) {
-  const m = String(text).trim().match(/^(\d+)\s*h\s*(\d+)?\s*m?$|^(\d+):(\d{1,2})$|^(\d+)\s*m(in)?$/i);
-  if (!m) return null;
-  if (m[1] != null) return (+m[1]) * 3600 + (+(m[2] || 0)) * 60;
-  if (m[3] != null) return (+m[3]) * 3600 + (+m[4]) * 60;
-  return (+m[5]) * 60;
-}
 
 function start(app) {
   // Bambu Studio projects only for now: these tabs try the single-color settings, and how Snapmaker Orca
@@ -110,7 +85,7 @@ function renderCount(app) {
   const knobs = knobList();
   const alone = 1 + knobs.reduce((n, k) => n + k.values.length, 0);
   const all = knobs.reduce((n, k) => n * Math.max(1, k.values.length), 1);
-  const base = app.state.runs.find((r) => r.plate === app.state.plate && r.kind === "baseline");
+  const base = baselineOf(app);
   const per = base && base.metrics ? base.metrics.wall_s : null;
   const est = (n) => (per ? ` (about ${fmtTime(n * per)} of slicing)` : "");
   document.getElementById("d-count").textContent = knobs.length
@@ -185,7 +160,9 @@ function buildSearchList(app, list) {
     };
     if (left) btn("Stop", async () => { await app.api(`searches/${seg(s.id)}/cancel`, { method: "POST" }); await refreshSearches(app, true); });
     if (s.counts.cancelled || s.counts.error) btn("Continue", async () => { await app.api(`searches/${seg(s.id)}/resume`, { method: "POST" }); await refreshSearches(app, true); });
-    btn("Delete", async () => { await app.api(`searches/${seg(s.id)}`, { method: "DELETE" }); if (ui.selected === s.id) ui.selected = null; await refreshSearches(app, true); });
+    btn("Delete", async () => {
+      if (!window.confirm("Delete this search? Its slices stay in the cache, so searching again is quick.")) return;
+      await app.api(`searches/${seg(s.id)}`, { method: "DELETE" }); if (ui.selected === s.id) ui.selected = null; await refreshSearches(app, true); });
     list.appendChild(li);
   }
 }
@@ -248,7 +225,7 @@ function renderResults(app) {
     return;
   }
   const pts = points(s);
-  const base = app.state.runs.find((r) => r.plate === s.plate && r.kind === "baseline");
+  const base = baselineOf(app, s.plate);
   const baseGoals = base && base.goals;
   const goalsAvail = Object.keys(ui.catalog.goals).filter((g) => pts.some((p) => p[g] != null));
   const pct = s.total ? Math.round((100 * s.counts.done) / s.total) : 0;
@@ -259,7 +236,7 @@ function renderResults(app) {
         <div id="d-weights" class="d-weights"></div>
         <div class="d-limits">
           <label class="field">Max print time <input type="text" id="d-maxtime" placeholder="2h30m" value="${esc(ui.limits.maxTime)}"></label>
-          <label class="field">Min stiffness % <input type="text" id="d-minstiff" placeholder="85" value="${esc(ui.limits.minStiffness)}"></label>
+          <label class="field">Min strength % <input type="text" id="d-minstiff" placeholder="85" value="${esc(ui.limits.minStiffness)}"></label>
           <label class="field">Up the chart <select id="d-y"></select></label>
         </div>
       </div>
@@ -279,7 +256,7 @@ function renderResults(app) {
   const ysel = box.querySelector("#d-y");
   const yOpts = goalsAvail.filter((g) => g !== "time_s");
   if (ysel.options.length !== yOpts.length) {
-    ysel.innerHTML = yOpts.map((g) => `<option value="${esc(g)}">${esc(ui.catalog.goals[g].label)}</option>`).join("");
+    ysel.innerHTML = yOpts.map((g) => `<option value="${esc(g)}">${esc(goalLabel(g, ui.catalog.goals[g]))}</option>`).join("");
   }
   if (!yOpts.includes(ui.yGoal)) ui.yGoal = yOpts[0];
   ysel.value = ui.yGoal;
@@ -317,7 +294,7 @@ function renderTable(app, pts) {
       <td>${stands}</td><td><button type="button" class="link" data-pick="${esc(p.c.run_id)}" aria-pressed="${picked}">${picked ? "Picked" : "Pick"}</button></td></tr>`;
   }).join("");
   box.innerHTML = `<details class="d-cands" ${ui.tableOpen ? "open" : ""}><summary>The ${pts.length} candidates as a table</summary>
-    <div class="chart"><table class="table d-ctable"><tr><th>Settings</th>${goals.map((g) => `<th>${esc(ui.catalog.goals[g].label)}</th>`).join("")}<th>How it stands</th><th><span class="visually-hidden">Pick</span></th></tr>${rows}</table></div></details>`;
+    <div class="chart"><table class="table d-ctable"><tr><th>Settings</th>${goals.map((g) => `<th>${esc(goalLabel(g, ui.catalog.goals[g]))}</th>`).join("")}<th>How it stands</th><th><span class="visually-hidden">Pick</span></th></tr>${rows}</table></div></details>`;
   box.querySelector("details").ontoggle = (e) => { ui.tableOpen = e.target.open; };
   for (const b of box.querySelectorAll("[data-pick]")) b.onclick = () => { ui.picked = b.dataset.pick; ui.manual = true; renderResults(app); };
 }
@@ -329,8 +306,9 @@ function renderWeights(app, goalsAvail) {
   box.dataset.key = key;
   box.innerHTML = goalsAvail.map((g) => {
     const meta = ui.catalog.goals[g];
-    const tag = meta.source === "proxy" && !/proxy/i.test(meta.label) ? " (proxy)" : "";
-    return `<label class="field d-weight"><span>${term(meta.label + tag, meta.explain)}: matters</span>
+    const label = g === "cost" ? meta.label : goalLabel(g, meta);
+    const tag = meta.source === "proxy" && !/proxy/i.test(label) ? " (proxy)" : "";
+    return `<label class="field d-weight"><span>${term(label + tag, meta.explain)}: matters</span>
       <input type="range" min="0" max="10" step="1" value="${Number(ui.weights[g]) || 0}" data-goal="${esc(g)}"><output>${Number(ui.weights[g]) || 0}</output></label>`;
   }).join("");
   for (const r of box.querySelectorAll("input[type=range]")) r.oninput = () => {
@@ -378,7 +356,7 @@ function drawScatter(app, pts, baseGoals) {
     const tip = document.getElementById("tooltip");
     c.addEventListener("mouseenter", (ev) => {
       tip.innerHTML = `<strong>${esc(p.c.label)}</strong><br>${goalValue("time_s", p.time_s)}, ${goalValue("grams", p.grams)}` +
-        (p.stiffness != null ? `, stiffness ${p.stiffness.toFixed(1)}%` : "") + (isFront ? "" : `<br><span class="muted">${ok[i] ? "dominated" : "outside your limits"}</span>`);
+        (p.stiffness != null ? `, strength ${p.stiffness.toFixed(1)}%` : "") + (isFront ? "" : `<br><span class="muted">${ok[i] ? "dominated" : "outside your limits"}</span>`);
       tip.style.left = `${ev.clientX + 14}px`; tip.style.top = `${ev.clientY + 14}px`; tip.hidden = false;
     });
     c.addEventListener("mouseleave", () => { tip.hidden = true; });
@@ -402,7 +380,8 @@ function renderPicked(app, pts, baseGoals) {
   const stats = goals.map((g) => {
     const meta = ui.catalog.goals[g];
     const d = baseGoals && baseGoals[g] != null ? goalDelta(g, p[g] - baseGoals[g], meta.better) : null;
-    return `<div class="stat"><div class="label">${esc(meta.label)}${meta.source === "proxy" && !/proxy/i.test(meta.label) ? " (proxy)" : ""}</div>
+    const label = goalLabel(g, meta);
+    return `<div class="stat"><div class="label">${esc(label)}${meta.source === "proxy" && !/proxy/i.test(label) ? " (proxy)" : ""}</div>
       <div class="value">${goalValue(g, p[g])}</div>${d ? `<div class="delta ${d.cls}">${d.text} vs current</div>` : ""}</div>`;
   }).join("");
   const assign = Object.entries(p.c.assignment);
@@ -414,17 +393,9 @@ function renderPicked(app, pts, baseGoals) {
       <button type="button" class="primary" id="d-compare">Compare with current, layer by layer</button>
       <button type="button" class="ghost" id="d-save">Save as .3mf</button>
     </div>
-    <p class="muted small">Stiffness is a proxy and surface quality isn't measured: print a test piece before a batch.</p>`;
+    <p class="muted small">Strength and quality are proxies worked out from the toolpaths, not measurements of a print: print a test piece before a batch.</p>`;
   const compare = box.querySelector("#d-compare"), save = box.querySelector("#d-save");
-  compare.onclick = () => withButton(compare, async () => {
-    await app.api(`runs/${seg(p.c.run_id)}/pin`, { method: "POST", body: { pinned: true } });
-    await app.poll();
-    const base = app.state.runs.find((r) => r.plate === app.state.plate && r.kind === "baseline");
-    app.state.A = base ? base.id : app.state.A;
-    app.state.B = p.c.run_id;
-    app.renderRuns();
-    app.switchTab("layers");
-  });
+  compare.onclick = () => withButton(compare, () => compareWithCurrent(app, p.c.run_id));
   save.onclick = () => withButton(save, async () => {
     const run = app.state.runs.find((r) => r.id === p.c.run_id) || { id: p.c.run_id, label: p.c.label };
     if (!assign.length) { window.alert("These are your current settings; there is nothing new to save."); return; }

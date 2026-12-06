@@ -57,17 +57,17 @@
   </aside>
 
   <main class="main">
-    <nav class="tabs" role="tablist" aria-label="Views">
-      <button role="tab" data-tab="layers" aria-selected="true">Layers</button>
-      <button role="tab" data-tab="time">Time per layer</button>
-      <button role="tab" data-tab="flow">Flow</button>
-      <button role="tab" data-tab="features">Where the time goes</button>
-    </nav>
+    <div class="tabs" role="tablist" aria-label="Views">
+      <button type="button" role="tab" id="tabbtn-layers" data-tab="layers" aria-controls="tab-layers" aria-selected="true" tabindex="0">Layers</button>
+      <button type="button" role="tab" id="tabbtn-time" data-tab="time" aria-controls="tab-time" aria-selected="false" tabindex="-1">Time per layer</button>
+      <button type="button" role="tab" id="tabbtn-flow" data-tab="flow" aria-controls="tab-flow" aria-selected="false" tabindex="-1">Flow</button>
+      <button type="button" role="tab" id="tabbtn-features" data-tab="features" aria-controls="tab-features" aria-selected="false" tabindex="-1">Where the time goes</button>
+    </div>
 
     <div id="summary" class="summary"></div>
     <p id="view-error" class="error" role="alert" hidden></p>
 
-    <section id="tab-layers" class="tab" role="tabpanel">
+    <section id="tab-layers" class="tab" role="tabpanel" aria-labelledby="tabbtn-layers">
       <div class="toolbar">
         <label class="slider">
           <span>Layer</span>
@@ -90,25 +90,25 @@
         <button type="button" id="fit" class="ghost">Fit plate</button>
       </div>
       <div id="canvases" class="canvases">
-        <figure class="pane"><canvas id="canvas-a"></canvas><figcaption id="cap-a"></figcaption></figure>
-        <figure class="pane" id="pane-b"><canvas id="canvas-b"></canvas><figcaption id="cap-b"></figcaption></figure>
+        <figure class="pane"><canvas id="canvas-a" tabindex="0" role="application" aria-label="Run A: toolpaths of this layer"></canvas><figcaption id="cap-a"></figcaption></figure>
+        <figure class="pane" id="pane-b"><canvas id="canvas-b" tabindex="0" role="application" aria-label="Run B: toolpaths of this layer"></canvas><figcaption id="cap-b"></figcaption></figure>
       </div>
       <div id="legend" class="legend"></div>
     </section>
 
-    <section id="tab-time" class="tab" role="tabpanel" hidden>
-      <p class="muted">Seconds per layer from the time model (it matches the slicer's estimate). Click a bar to open that layer.</p>
+    <section id="tab-time" class="tab" role="tabpanel" aria-labelledby="tabbtn-time" hidden>
+      <p class="muted">Seconds per layer from the time model (it matches the slicer's estimate). Click a bar to open that layer; with the keyboard, focus the chart, move with Left and Right, and press Enter.</p>
       <div id="time-chart" class="chart"></div>
       <div id="time-slowest"></div>
     </section>
 
-    <section id="tab-flow" class="tab" role="tabpanel" hidden>
-      <p class="muted">Commanded flow per layer against the filament's max volumetric speed. Time spent near the cap can't get faster by raising speeds.</p>
+    <section id="tab-flow" class="tab" role="tabpanel" aria-labelledby="tabbtn-flow" hidden>
+      <p class="muted">Commanded flow per layer against the filament's max volumetric speed. Time spent near the cap can't get faster by raising speeds. Hover the chart, or focus it and use Left and Right, to read a layer.</p>
       <div id="flow-chart" class="chart"></div>
       <div id="flow-notes"></div>
     </section>
 
-    <section id="tab-features" class="tab" role="tabpanel" hidden>
+    <section id="tab-features" class="tab" role="tabpanel" aria-labelledby="tabbtn-features" hidden>
       <div id="feature-chart" class="chart"></div>
       <h3>Time model check</h3>
       <p class="muted">The slicer's own numbers next to this tool's estimate for the same G-code.</p>

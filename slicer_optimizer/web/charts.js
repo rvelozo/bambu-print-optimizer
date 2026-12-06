@@ -23,6 +23,33 @@ export function fmtDelta(s) {
   return (s < 0 ? "−" : "+") + fmtTime(Math.abs(s));
 }
 
+// Reading a per-layer chart without a pointer: the chart takes focus, Left and Right (Home, End)
+// move a marker from layer to layer, the layer's figures are written under the chart (and said by
+// a screen reader), and Enter does what a click on that layer does.
+function keyboard(svg, container, { n, start, tip, onPick, xOf, top, bottom }) {
+  svg.setAttribute("tabindex", "0");
+  svg.setAttribute("role", "application");
+  const out = document.createElement("p");
+  out.className = "chart-readout small";
+  out.setAttribute("aria-live", "polite");
+  container.appendChild(out);
+  const mark = el("line", { y1: top, y2: bottom, class: "chart-cursor", visibility: "hidden" }, svg);
+  let i = Math.max(0, Math.min(n - 1, start ?? 0));
+  const show = () => {
+    mark.setAttribute("x1", xOf(i));
+    mark.setAttribute("x2", xOf(i));
+    mark.setAttribute("visibility", "visible");
+    out.innerHTML = tip(i).replace(/<br>/g, " · ");  // the tooltip's own markup, on one line
+  };
+  svg.addEventListener("focus", show);
+  svg.addEventListener("blur", () => mark.setAttribute("visibility", "hidden"));
+  svg.addEventListener("keydown", (e) => {
+    const to = { ArrowRight: i + 1, ArrowLeft: i - 1, PageUp: i + 10, PageDown: i - 10, Home: 0, End: n - 1 }[e.key];
+    if (to != null) { i = Math.max(0, Math.min(n - 1, to)); show(); e.preventDefault(); }
+    else if ((e.key === "Enter" || e.key === " ") && onPick) { onPick(i); e.preventDefault(); }
+  });
+}
+
 function niceStep(max, target = 5) {
   const raw = max / target;
   const mag = Math.pow(10, Math.floor(Math.log10(raw || 1)));
@@ -46,7 +73,7 @@ export function layerBars(container, opts) {
   const max = Math.max(1e-9, ...opts.a, ...(opts.b || []));
   const step = opts.time ? timeStep(max) : niceStep(max);
   const top = Math.ceil(max / step) * step;
-  const svg = el("svg", { width, height, role: "img", "aria-label": opts.aria || "chart" }, container);
+  const svg = el("svg", { width, height, "aria-label": `${opts.aria || "Chart"}. Left and Right read each layer; Enter opens it.` }, container);
   const x = (i) => m.l + (i / n) * iw;
   const y = (v) => m.t + ih - (v / top) * ih;
   for (let v = 0; v <= top + 1e-9; v += step) {
@@ -72,7 +99,7 @@ export function layerBars(container, opts) {
   if (opts.b) {
     let d = "";
     for (let i = 0; i < n; i++) d += `${i ? "L" : "M"}${x(i)},${y(opts.b[i] || 0)}H${x(i + 1)}`;
-    el("path", { d, fill: "none", stroke: "var(--b)", "stroke-width": 2 }, svg);
+    el("path", { d, fill: "none", stroke: "var(--b-line)", "stroke-width": 2 }, svg);
   }
   if (opts.cap != null) {
     el("line", { x1: m.l, x2: m.l + iw, y1: y(opts.cap), y2: y(opts.cap), stroke: "var(--bad)", "stroke-dasharray": "4 3" }, svg);
@@ -94,6 +121,7 @@ export function layerBars(container, opts) {
     tip.hidden = true;
     opts.onPick && opts.onPick(i);
   });
+  if (n) keyboard(svg, container, { n, start: opts.selected, tip: opts.tip, onPick: opts.onPick, xOf: (i) => x(i + 0.5), top: m.t, bottom: m.t + ih });
 }
 
 // Lines per layer. series: [{values, color, dash, label}]
@@ -106,7 +134,7 @@ export function layerLines(container, { series, n, labels, cap, tip, fmt, aria }
   const max = Math.max(1e-9, cap || 0, ...series.flatMap((s) => s.values));
   const step = niceStep(max);
   const top = Math.ceil((max * 1.05) / step) * step;
-  const svg = el("svg", { width, height, role: "img", "aria-label": aria || "chart" }, container);
+  const svg = el("svg", { width, height, "aria-label": `${aria || "Chart"}. Left and Right read each layer.` }, container);
   const x = (i) => m.l + ((i + 0.5) / n) * iw;
   const y = (v) => m.t + ih - (v / top) * ih;
   for (let v = 0; v <= top + 1e-9; v += step) {
@@ -140,6 +168,7 @@ export function layerLines(container, { series, n, labels, cap, tip, fmt, aria }
     tipEl.hidden = false;
   });
   hit.addEventListener("mouseleave", () => { tipEl.hidden = true; });
+  if (n) keyboard(svg, container, { n, tip, xOf: x, top: m.t, bottom: m.t + ih });
 }
 
 // Grouped horizontal bars: rows [{label, a, b, color}]

@@ -1,7 +1,7 @@
 // The Optimize tab: say what should improve, the tool picks the settings, slices
 // them for real (each alone, then combinations of what helped) and recommends one.
 import { fmtTime, fmtDelta } from "./charts.js";
-import { escapeHtml as esc, latest, pollEvery, seg, withButton } from "./shared.js";
+import { escapeHtml as esc, latest, pollEvery, roving, seg, setRoving, term, withButton } from "./shared.js";
 
 const LEVELS = [["Off", 0], ["A little", 1], ["Some", 3], ["A lot", 6]];
 const BUDGETS = [["About 10 minutes", 600], ["About 30 minutes", 1800], ["About an hour", 3600], ["About 3 hours", 10800]];
@@ -118,6 +118,7 @@ function start(app) {
   $("opt-maxtime").oninput = (e) => { ui.limits.max_time = e.target.value; onPriorities(app); };
   $("opt-maxgrams").oninput = (e) => { ui.limits.max_grams = e.target.value; onPriorities(app); };
   $("opt-form").addEventListener("submit", (e) => { e.preventDefault(); create(app); });
+  roving($("opt-goals"), "[role=radio]", { vertical: true, onMove: (b) => b.click() });
   pollEvery(2000, () => app.state.tab === "optimize", () => refresh(app));
 }
 
@@ -160,16 +161,22 @@ function renderGoals(app) {
   $("opt-goals").innerHTML = ORDER.filter((g) => ui.goals[g]).map((g) => {
     const meta = ui.goals[g];
     const unavailable = bg && bg[g] == null;
-    const proxy = meta.source === "proxy" ? `<span class="tag" title="${esc(meta.explain || "")}">proxy</span>` : "";
+    const proxy = meta.source === "proxy" ? `<span class="tag">proxy</span>` : "";
     const now = !bg ? "" : g === "quality" ? "100% is as good as now" : `now ${value(g, bg[g])}`;
     const levels = LEVELS.map(([l, w]) => `<button type="button" role="radio" aria-checked="${ui.weights[g] === w}" data-goal="${esc(g)}" data-w="${w}" ${unavailable ? "disabled" : ""}>${l}</button>`).join("");
-    return `<div class="opt-goal" title="${esc(meta.explain || "")}">
-      <div class="opt-goal-name"><strong>${esc(meta.want)}</strong> ${proxy}<span class="muted small">${unavailable ? "can't be measured on this part" : esc(now)}</span></div>
+    return `<div class="opt-goal">
+      <div class="opt-goal-name"><strong>${term(meta.want, meta.explain)}</strong> ${proxy}<span class="muted small">${unavailable ? "can't be measured on this part" : esc(now)}</span></div>
       <div class="seg" role="radiogroup" aria-label="${esc(meta.want)}">${levels}</div></div>`;
   }).join("");
+  // each group is one tab stop; the arrow keys move through its levels and choose
+  for (const group of $("opt-goals").querySelectorAll("[role=radiogroup]")) {
+    const radios = [...group.querySelectorAll("[role=radio]")];
+    setRoving(radios, radios.find((r) => r.getAttribute("aria-checked") === "true"));
+  }
   for (const b of $("opt-goals").querySelectorAll("button[data-goal]")) b.onclick = () => {
     ui.weights[b.dataset.goal] = +b.dataset.w;
     for (const other of b.parentElement.querySelectorAll("button[data-goal]")) other.setAttribute("aria-checked", String(other === b));
+    setRoving(b.parentElement.querySelectorAll("button[data-goal]"), b);
     ui.goalsSig = JSON.stringify([app.state.plate, bg, ui.weights]);  // what the buttons now show
     onPriorities(app);
   };
@@ -233,9 +240,9 @@ function renderAllowed(app) {
   $("opt-allowed").innerHTML = p.catalog.map((k) => {
     const why = skipped[k.key];
     const inapplicable = why && ui.allowed.has(k.key) && !tried.has(k.key);
-    return `<label class="check opt-knob ${inapplicable ? "muted" : ""}" title="${esc(k.explain || "")}">
+    return `<label class="check opt-knob ${inapplicable ? "muted" : ""}">
       <input type="checkbox" data-key="${esc(k.key)}" ${ui.allowed.has(k.key) ? "checked" : ""}>
-      <span>${esc(k.label)}${k.scope === "print-wide" ? " (print-wide)" : ""}
+      <span>${term(k.label, k.explain)}${k.scope === "print-wide" ? " (print-wide)" : ""}
       <span class="muted small">now ${esc(k.current ?? "varies")}${inapplicable ? `; ${esc(why)}` : ""}${!ui.allowed.has(k.key) && k.off_by_default ? `; ${esc(k.off_by_default)}` : ""}</span></span></label>`;
   }).join("");
   for (const cb of $("opt-allowed").querySelectorAll("input[type=checkbox]")) cb.onchange = () => {
@@ -502,8 +509,8 @@ function qualityTable(q) {
       <td class="num ${cls}">${Math.abs(d) < 0.5 ? "same" : `${a.score.toFixed(0)}%`}</td></tr>`;
   }).join("");
   return `<details class="opt-quality" ${ui.qualityOpen === false ? "" : "open"}><summary class="small">Quality aspects</summary>
-    <table class="table opt-qtable"><tr><th>Aspect</th><th class="num" title="Share of the measured surface: how much the aspect counts">Counts</th><th>Now</th><th>These settings</th><th class="num">vs now</th></tr>${rows}</table>
-    <p class="muted small">Slower and finer is assumed to look better: steps on slopes are layer height times the slope; speeds are what the printer reaches after acceleration. Over air, each overhang class is compared with itself. A top surface also scores lower with fewer solid layers than now.</p></details>`;
+    <table class="table opt-qtable"><tr><th>Aspect</th><th class="num">Counts</th><th>Now</th><th>These settings</th><th class="num">vs now</th></tr>${rows}</table>
+    <p class="muted small">"Counts" is each aspect's share of the measured surface: how much it weighs in the quality figure. Slower and finer is assumed to look better: steps on slopes are layer height times the slope; speeds are what the printer reaches after acceleration. Over air, each overhang class is compared with itself. A top surface also scores lower with fewer solid layers than now.</p></details>`;
 }
 
 function alternatives(o, chosen) {
@@ -541,7 +548,7 @@ function effectsTable(o, chosen) {
       const small = Math.abs(v.deltas[g] || 0) <= (o.tolerance[g] || 0) && dd.text !== "same";
       return `<td class="${small ? "muted" : dd.cls}">${small ? `${dd.text} (too small)` : dd.text}</td>`;
     }).join("");
-    return `<tr class="${e.matters ? "" : "muted"}">${i === 0 ? `<td class="opt-k" rowspan="${arr.length}" title="${esc(e.explain || "")}">${esc(e.label)}<div class="muted small">now ${esc(e.current ?? "?")}</div></td>` : ""}<td class="opt-v">${esc(v.value)}</td>${cells}</tr>`;
+    return `<tr class="${e.matters ? "" : "muted"}">${i === 0 ? `<td class="opt-k" rowspan="${arr.length}">${term(e.label, e.explain)}<div class="muted small">now ${esc(e.current ?? "?")}</div></td>` : ""}<td class="opt-v">${esc(v.value)}</td>${cells}</tr>`;
   }).join("")).join("");
   return `<h3>What each setting did on its own</h3>
     <p class="muted small">Change against the current settings on this plate. Changes smaller than the slicer's repeat noise or 0.2% of the current value (${fmtTime(o.tolerance.time_s || 0)} of print time here) count as no change; greyed settings didn't help any goal you chose.</p>

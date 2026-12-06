@@ -82,3 +82,60 @@ export function pollEvery(ms, when, poll) {
     try { await poll(); } catch (e) { /* the next tick asks again */ } finally { out = false; }
   }, ms);
 }
+
+// ---- keyboard patterns -------------------------------------------------------------------
+
+// One tab stop for a group (a tab list, a radio group): the chosen item, or the first one.
+export function setRoving(items, chosen) {
+  const list = [...items];
+  const at = list.includes(chosen) ? chosen : list.find((b) => !b.disabled) || list[0];
+  for (const b of list) b.tabIndex = b === at ? 0 : -1;
+}
+
+// Arrow keys, Home and End move between a group's items, as the WAI-ARIA tab and radio patterns
+// ask. `vertical` also takes Up and Down (radio groups); `onMove` runs for the item moved to
+// (radios are chosen as they are reached; tabs are only focused, Enter or Space opens one).
+export function roving(container, selector, { vertical = false, onMove = null } = {}) {
+  container.addEventListener("keydown", (e) => {
+    if (e.altKey || e.ctrlKey || e.metaKey) return;
+    const here = e.target.closest ? e.target.closest(selector) : null;
+    if (!here || !container.contains(here)) return;
+    const items = [...container.querySelectorAll(selector)].filter((b) => !b.disabled && !b.hidden);
+    const at = items.indexOf(here);
+    let to = null;
+    if (e.key === "ArrowRight" || (vertical && e.key === "ArrowDown")) to = (at + 1) % items.length;
+    else if (e.key === "ArrowLeft" || (vertical && e.key === "ArrowUp")) to = (at - 1 + items.length) % items.length;
+    else if (e.key === "Home") to = 0;
+    else if (e.key === "End") to = items.length - 1;
+    if (to == null || at < 0) return;
+    e.preventDefault();
+    items[to].focus();
+    if (onMove) onMove(items[to]);
+  });
+}
+
+// ---- words with an explanation -------------------------------------------------------------
+
+// A word or phrase whose explanation opens on hover and on keyboard focus (not a title, which a
+// keyboard can't open). Escape closes it; it stays while the pointer moves onto it.
+let tips = 0;
+export function term(shown, explanation) {
+  if (!explanation) return escapeHtml(shown);
+  const id = `tip-${++tips}`;
+  return `<span class="term" tabindex="0" aria-describedby="${id}">${escapeHtml(shown)}<span class="term-tip" role="tooltip" id="${id}">${escapeHtml(explanation)}</span></span>`;
+}
+
+if (typeof document !== "undefined" && document.addEventListener) {
+  // Escape closes an open explanation, whether hover or focus opened it; it can open again
+  // once the pointer and the focus have both left it.
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape" || !document.querySelectorAll) return;
+    for (const t of document.querySelectorAll(".term:hover, .term:focus")) t.classList.add("off");
+  });
+  const rearm = (e) => {
+    const t = e.target && e.target.closest ? e.target.closest(".term.off") : null;
+    if (t) setTimeout(() => { if (!t.matches(":hover") && !t.matches(":focus")) t.classList.remove("off"); }, 0);
+  };
+  document.addEventListener("mouseout", rearm);
+  document.addEventListener("focusout", rearm);
+}

@@ -2,14 +2,14 @@
 // what can be changed to spend less of it (measured by real slices), and a recommendation
 // limited to what test prints on this printer have shown to look right.
 import { fmtTime, fmtDelta } from "./charts.js";
-import { escapeHtml as esc, keepFocus, latest, pollEvery, rebaseNote, safeColor, seg, withButton } from "./shared.js";
+import { escapeHtml as esc, keepFocus, latest, pollEvery, rebaseNote, roving, safeColor, seg, setRoving, term as explained, withButton } from "./shared.js";
 
 const DEPTH = "mmu_segmented_region_max_width", CORE = "@base_filament", PRIME = "prime_volume";
 const INTERLOCK = "mmu_segmented_region_interlocking_depth", WALLS = "wipe_tower_wall_type", TOWER = "enable_prime_tower";
 const ORDER = [DEPTH, CORE, PRIME, WALLS, TOWER, INTERLOCK];
 const LIGHT_PLATE = "#8f949b";  // lines in their filament's color: black filament needs a light plate
 
-const ui = { plate: null, data: null, cal: null, include: new Set(), sigs: {}, an: null, msg: "", error: "", busy: false, moreOpen: false, tipId: 0 };
+const ui = { plate: null, data: null, cal: null, include: new Set(), sigs: {}, an: null, msg: "", error: "", busy: false, moreOpen: false };
 const $ = (id) => document.getElementById(id);
 const requests = latest();  // only the newest refresh draws: never another plate's numbers under this plate
 
@@ -25,10 +25,7 @@ const WORDS = {
   "slice": "One run of the slicer on the file. Every number on this page comes from one; nothing is estimated from formulas.",
 };
 
-function term(word, shown = word) {
-  const id = `mc-tip-${++ui.tipId}`;
-  return `<span class="term" tabindex="0" aria-describedby="${id}">${esc(shown)}<span class="term-tip" role="tooltip" id="${id}">${esc(WORDS[word])}</span></span>`;
-}
+const term = (word, shown = word) => explained(shown, WORDS[word]);
 
 // ---- small formatting helpers -----------------------------------------------------------
 
@@ -41,7 +38,7 @@ function deltaHtml(d, kind, small) {
   const shown = kind === "time" ? 0.5 : kind === "count" ? 0.5 : 0.005;
   if (Math.abs(d) < shown) return `<span class="muted">same</span>`;
   const text = kind === "time" ? fmtDelta(d) : kind === "count" ? signed(d, "", 0) : signed(d, " g");
-  if (small) return `<span class="muted" title="Smaller than the slicer's repeat noise: no change">${text}</span>`;
+  if (small) return `<span class="muted">${text} (within the slicer's repeat noise)</span>`;
   return `<span class="${d < 0 ? "good" : "bad"}">${text}</span>`;
 }
 
@@ -105,8 +102,8 @@ function start(app) {
   $("mc-words").innerHTML = Object.entries(WORDS).map(([w, t]) => `<dt>${esc(w[0].toUpperCase() + w.slice(1))}</dt><dd>${esc(t)}</dd>`).join("");
   if (opensHere) app.switchTab("colors");
   pollEvery(2000, () => app.state.tab === "colors" && !document.hidden, () => refresh(app));
-  // Escape closes an explanation opened by keyboard focus
-  section.addEventListener("keydown", (e) => { if (e.key === "Escape" && e.target.classList.contains("term")) e.target.blur(); });
+  // "What was tested" is a radio group: one tab stop, the arrow keys move and choose
+  roving($("mc-record"), "[role=radio]", { vertical: true, onMove: (b) => b.click() });
 }
 
 async function render(app) {
@@ -241,8 +238,8 @@ function drawPlastic(app, base) {
         (x.support_g > 0.005 ? `, supports ${g2(x.support_g)}` : "");
       const colour = safeColor(x.colour);
       return `<tr>
-        <td class="mc-fname">${filamentLabel(app, x.slot)}${x.slot === coreSlot ? ` <span class="tag" title="The objects on this plate are made of this filament">core</span>` : ""}</td>
-        <td class="mc-barcell"><div class="mc-bar" role="img" aria-label="${esc(label)}" title="${esc(label)}">
+        <td class="mc-fname">${filamentLabel(app, x.slot)}${x.slot === coreSlot ? ` <span class="tag">${explained("core", "The objects on this plate are made of this filament.")}</span>` : ""}</td>
+        <td class="mc-barcell"><div class="mc-bar" role="img" aria-label="${esc(label)}">
           <span class="mc-seg part" style="width:${w(x.part_g)};--c:${colour}"></span>
           <span class="mc-seg tower" style="width:${w(x.tower_g)};--c:${colour}"></span>
           ${flush > 0.005 ? `<span class="mc-seg flush" style="width:${w(flush)};--c:${colour}"></span>` : ""}
@@ -250,7 +247,7 @@ function drawPlastic(app, base) {
           <div class="mc-barnums">${g2(x.part_g)} in the part · ${g2(x.tower_g)} on the tower${flush > 0.005 ? ` · ${g2(flush)} purged` : ""}${x.support_g > 0.005 ? ` · ${g2(x.support_g)} supports` : ""}</div></td>
         <td><strong>${g2(x.grams)}</strong></td>
         <td>${share[x.slot] != null ? `${Math.round(100 * share[x.slot])}%` : "–"}</td>
-        <td title="Layers ${esc(x.first_layer)}–${esc(x.last_layer)}">${esc(x.layers)}</td></tr>`;
+        <td>${esc(x.layers)}${x.first_layer != null ? ` <span class="muted small">(${esc(x.first_layer)}–${esc(x.last_layer)})</span>` : ""}</td></tr>`;
     }).join("");
     const tower = f.tower_g || 0;
     const note = rebaseNote(base);
@@ -265,11 +262,11 @@ function drawPlastic(app, base) {
       ${note ? `<p class="muted small">${esc(note)}</p>` : ""}
       <p class="mc-lead">Each ${term("tool change")} first pushes the new filament through the ${term("prime tower")}, so the more often colors
         alternate, the more plastic goes there instead of into the part.${purged ? " Plastic purged between colors is what the printer pushes out to clear the last color before the new one prints." : ""}
-        The surface column is each filament's share of the painted surface.</p>
+        The surface column is each filament's share of the painted surface; the layers column is how many layers it prints on (first to last).</p>
       <div class="chart"><table class="table mc-fil">
         <tr><th>Filament</th><th class="mc-barcell"><span class="mc-key part"></span>part <span class="mc-key tower"></span>prime tower${
           purged ? ` <span class="mc-key flush"></span>purged` : ""} <span class="mc-key support"></span>supports</th>
-          <th>Total</th><th title="Share of the model's painted surface">Surface</th><th title="Layers the filament prints on">Layers</th></tr>
+          <th>Total</th><th>Surface</th><th>Layers</th></tr>
         ${rows}</table></div>
       <p class="muted small">Grams counted from the toolpaths (volume × the filament's density)${purged ? "; the plastic purged between colors is counted apart" : ""}. ${slicerCheck(f.by_filament)}</p>`;
   });
@@ -374,8 +371,9 @@ function tries(app, key) {
 }
 
 function testState(e) {
-  if (e.proven) return `<span class="mc-ok" title="A test print on this printer showed this value looks right">✓ tested</span>`;
-  return `<span class="mc-need" title="${esc(e.why || "")}">needs a test print</span>`;
+  // the reason is text in the cell: which test, at which value, is what the reader needs here
+  if (e.proven) return `<span class="mc-ok">✓ tested: looked right on this printer</span>`;
+  return `<span class="mc-need">${esc(e.why || "needs a test print")}</span>`;
 }
 
 function optionsTable(app, key, effects, base) {
@@ -397,7 +395,7 @@ function optionsTable(app, key, effects, base) {
     return `<tr class="${e.measured && !e.helps ? "muted" : ""}"><td class="mc-v">${valueLabel(app, key, e.value)}${at}</td>${cells}<td class="mc-t">${testState(e)}</td></tr>`;
   }).join("");
   const now = bm ? `<tr class="mc-nowrow"><td class="mc-v">now</td><td>${fmtTime(bm.total_s)}</td><td>${g2(bm.grams)}</td><td>${g2(bm.tower_g)}</td><td>${(bm.tool_changes ?? 0).toLocaleString()}</td><td></td></tr>` : "";
-  return `<div class="chart"><table class="table mc-opts"><tr><th>Value</th><th>Print time</th><th>Plastic</th><th>Prime tower</th><th>${cap("tool change")}s</th><th></th></tr>${now}${rows}</table></div>`;
+  return `<div class="chart"><table class="table mc-opts"><tr><th>Value</th><th>Print time</th><th>Plastic</th><th>Prime tower</th><th>${cap("tool change")}s</th><th>Test print</th></tr>${now}${rows}</table></div>`;
 }
 
 // ---- pictures ---------------------------------------------------------------------------
@@ -744,7 +742,7 @@ function drawTests(app) {
     const result = (r) => ({ good: "looks right", shows_core: "core shows through", bad: r.kind === "prime_volume" ? "smears or gaps" : "doesn't look right" }[r.verdict] || esc(r.verdict));
     const fil = (lab, slot) => (slot ? filamentLabel(app, slot, true) : lab ? `${swatch(lab.colour)}<span class="muted">${esc(lab.name || "")}</span>` : "?");
     box.innerHTML = `<h3>Recorded on ${esc(cal.printer)}</h3><div class="chart"><table class="table mc-recs">
-      <tr><th>Date</th><th>Test</th><th>Color</th><th>Over core</th><th>Value</th><th>Result</th><th>Note</th><th></th></tr>
+      <tr><th>Date</th><th>Test</th><th>Color</th><th>Over core</th><th>Value</th><th>Result</th><th>Note</th><th><span class="visually-hidden">Delete</span></th></tr>
       ${cal.records.map((r) => `<tr><td>${esc(r.date)}</td><td>${what(r)}</td>
         <td>${fil(r.labels && r.labels.surface, r.surface_slot)}</td>
         <td>${r.kind === "color_depth" ? fil(r.labels && r.labels.base, r.base_slot) : "–"}</td>
@@ -859,6 +857,7 @@ function buildForms(app) {
   const setKind = (k) => {
     kind = k;
     for (const b of rec.querySelectorAll("[data-kind]")) b.setAttribute("aria-checked", String(b.dataset.kind === k));
+    setRoving(rec.querySelectorAll("[data-kind]"), rec.querySelector(`[data-kind="${k}"]`));
     $("mc-rec-base-l").hidden = k !== "color_depth";
     $("mc-rec-v-l").textContent = k === "color_depth" ? "Color depth tested" : "Prime volume tested";
     $("mc-rec-v").innerHTML = (k === "color_depth" ? ["1", "2", "3"] : ["30", "20", "15", "10"])

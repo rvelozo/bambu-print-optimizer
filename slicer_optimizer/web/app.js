@@ -2,7 +2,7 @@ import { LayerView, parseLayer } from "./layerview.js";
 import { featureColor, RAMP_CSS } from "./colors.js";
 import { layerBars, layerLines, featureBars, fmtTime, fmtDelta } from "./charts.js";
 import { enableDrop, quitApp, STALE_NOTICE } from "./opener.js";
-import { appStopped, escapeHtml, latest, pollEvery, rebaseNote, safeColor, seg, withButton } from "./shared.js";
+import { appStopped, escapeHtml, latest, pollEvery, rebaseNote, roving, safeColor, seg, setRoving, withButton } from "./shared.js";
 import { findSetting, nameOf, openPicker, valueText } from "./settingpicker.js";
 
 const $ = (id) => document.getElementById(id);
@@ -51,7 +51,8 @@ function renderPlates() {
   nav.innerHTML = "";
   for (const p of state.project.plates) {
     const b = document.createElement("button");
-    b.setAttribute("aria-selected", String(p.index === state.plate));
+    b.type = "button";
+    if (p.index === state.plate) b.setAttribute("aria-current", "true");  // the plate that is showing
     b.innerHTML = (p.thumbnail ? `<img class="plate-thumb" alt="" src="${thumbnailUrl(p.index, true)}">` : "") +
       `Plate ${escapeHtml(p.index)}<span>${escapeHtml(plateTitle(p))}</span>`;
     b.onclick = () => selectPlate(p.index);
@@ -120,8 +121,8 @@ function renderRuns(force = true) {
     li.innerHTML = `
       <div class="run-label">${escapeHtml(r.label)}</div>
       <div class="run-pick">
-        <button type="button" title="Show as A" class="${r.id === state.A ? "on-a" : ""}" data-pick="A">A</button>
-        <button type="button" title="Compare as B" class="${r.id === state.B ? "on-b" : ""}" data-pick="B">B</button>
+        <button type="button" title="Show as A" aria-label="Show as A" aria-pressed="${r.id === state.A}" class="${r.id === state.A ? "on-a" : ""}" data-pick="A">A</button>
+        <button type="button" title="Compare as B" aria-label="Compare as B" aria-pressed="${r.id === state.B}" class="${r.id === state.B ? "on-b" : ""}" data-pick="B">B</button>
       </div>
       <div class="run-numbers">${numbers}</div>
       ${note ? `<div class="run-note">${escapeHtml(note)}</div>` : ""}
@@ -331,7 +332,7 @@ function layerOf(run, index) {
 // One figure of the summary. label, value and delta.text are markup the caller built: anything
 // from a file in them is already escaped.
 function stat(label, value, delta, key) {
-  return `<div class="stat"><div class="label">${key ? `<span class="key" style="background:var(--${key})"></span>` : ""}${label}</div>
+  return `<div class="stat"><div class="label">${key ? `<span class="key ${key}" style="background:var(--${key})"></span>` : ""}${label}</div>
           <div class="value">${value}</div>${delta ? `<div class="delta ${delta.cls}">${delta.text}</div>` : ""}</div>`;
 }
 
@@ -451,6 +452,11 @@ async function renderLayers(a, b, aa, ab, current = () => true) {
              showTravel: state.showTravel, overlay: state.overlay && !!db, cap: aa.flow.cap,
              seamsA: la.seams, seamsB: lb ? lb.seams : [], showSeams: state.showSeams,
              filamentColors: filamentColors(aa) });
+  // what each pane shows, for a screen reader; the legend below has the layer's times by feature
+  const what = `${state.layer === 0 ? "the start G-code" : `layer ${state.layer} of ${n - 1}`}, toolpaths colored by ${state.colorBy === "width" ? "line width" : state.colorBy}`;
+  const keys = "Up and Down change the layer, plus and minus zoom, Shift with an arrow moves the view.";
+  $("canvas-a").setAttribute("aria-label", `${state.overlay && db ? "Runs A and B overlaid" : "Run A"}: ${what}. ${keys}`);
+  $("canvas-b").setAttribute("aria-label", `Run B: ${what}. ${keys}`);
   $("cap-a").textContent = state.overlay && db ? `A (blue) and B (orange), ${fmtTime(la.time_s)} vs ${fmtTime(lb.time_s)}` : `A  ${fmtTime(la.time_s)} on this layer`;
   $("cap-b").textContent = lb ? `B  ${fmtTime(lb.time_s)} on this layer` : "";
   renderLegend(aa, la, ab && lb);
@@ -472,7 +478,7 @@ function renderLegend(aa, la, lb) {
     const on = la.visits || [];
     box.innerHTML = on.length ? on.map((v) => {
       const slot = v.tool + 1, mm3 = v.part + v.tower + v.support + (v.other || 0);
-      return `<span title="${escapeHtml(names[slot] || "")}"><span class="sw" style="background:${safeColor(colors[slot])}"></span>Filament ${escapeHtml(slot)}: ` +
+      return `<span><span class="sw" style="background:${safeColor(colors[slot])}"></span>Filament ${escapeHtml(slot)}${names[slot] ? ` <span class="muted">${escapeHtml(names[slot])}</span>` : ""}: ` +
         `${mm3.toFixed(0)} mm³${v.tower ? `, ${Math.round(100 * v.tower / mm3)}% on the prime tower` : ""}</span>`;
     }).join("") + `<span class="muted">in the order they print on this layer</span>`
       : `<span class="muted">Nothing printed on this layer</span>`;
@@ -526,7 +532,7 @@ function renderFlow(a, aa, ab) {
     { values: aa.layers.map((l) => l.p95_flow), color: "var(--a)", label: "A p95" },
     { values: aa.layers.map((l) => l.max_flow), color: "var(--a)", dash: "3 3", label: "A max" },
   ];
-  if (ab) series.push({ values: Array.from({ length: n }, (_, i) => ab.layers[i]?.p95_flow || 0), color: "var(--b)", label: "B p95" });
+  if (ab) series.push({ values: Array.from({ length: n }, (_, i) => ab.layers[i]?.p95_flow || 0), color: "var(--b-line)", label: "B p95" });
   layerLines($("flow-chart"), {
     series, n, cap: aa.flow.cap, labels: (i) => (i === 0 ? "start" : String(i)), fmt: (v) => `${+v.toFixed(1)}`, aria: "Flow per layer",
     tip: (i) => {
@@ -578,20 +584,33 @@ function renderFeatures(a, aa, ab) {
 
 function switchTab(tab) {
   state.tab = tab;
-  for (const b of document.querySelectorAll(".tabs button")) b.setAttribute("aria-selected", String(b.dataset.tab === tab));
+  const buttons = [...document.querySelectorAll(".tabs [role=tab]")];
+  for (const b of buttons) b.setAttribute("aria-selected", String(b.dataset.tab === tab));
+  setRoving(buttons, buttons.find((b) => b.dataset.tab === tab));  // one tab stop: the open tab
   for (const s of document.querySelectorAll(".tab")) s.hidden = s.id !== `tab-${tab}`;
   refreshView();
+}
+
+// A tab button and its panel name each other, for the built-in tabs and the registered ones.
+function wireTab(button, panel) {
+  const name = button.dataset.tab;
+  button.id = `tabbtn-${name}`;
+  button.type = "button";
+  button.setAttribute("role", "tab");
+  button.setAttribute("aria-controls", `tab-${name}`);
+  if (!button.hasAttribute("aria-selected")) button.setAttribute("aria-selected", "false");
+  panel.setAttribute("role", "tabpanel");
+  panel.setAttribute("aria-labelledby", button.id);
+  button.onclick = () => switchTab(name);
 }
 
 // A tab from another module. It goes last, first, or right after the tab named in `after`.
 export function registerTab(name, label, render, { first = false, after = null } = {}) {
   tabs.set(name, render);
   const b = document.createElement("button");
-  b.setAttribute("role", "tab");
   b.dataset.tab = name;
   b.textContent = label;
-  b.setAttribute("aria-selected", "false");
-  b.onclick = () => switchTab(name);
+  b.tabIndex = -1;
   const nav = document.querySelector(".tabs");
   const anchor = after ? nav.querySelector(`[data-tab="${CSS.escape(after)}"]`) : null;
   if (anchor) anchor.after(b); else if (first) nav.prepend(b); else nav.appendChild(b);
@@ -600,10 +619,13 @@ export function registerTab(name, label, render, { first = false, after = null }
   section.className = "tab";
   section.hidden = true;
   document.querySelector(".main").appendChild(section);
+  wireTab(b, section);
   return section;
 }
 
-for (const b of document.querySelectorAll(".tabs button")) b.onclick = () => switchTab(b.dataset.tab);
+for (const b of document.querySelectorAll(".tabs button")) wireTab(b, $(`tab-${b.dataset.tab}`));
+// Left and Right, Home and End move along the tabs; Enter or Space opens the one in focus.
+roving(document.querySelector(".tabs"), "[role=tab]");
 $("layer").addEventListener("input", (e) => { state.layer = +e.target.value; refreshView(); });
 $("color-mode").addEventListener("change", (e) => { state.colorBy = e.target.value; refreshView(); });
 $("show-travel").addEventListener("change", (e) => { state.showTravel = e.target.checked; refreshView(); });
@@ -616,11 +638,25 @@ $("first-layer").addEventListener("click", () => {
   refreshView();
 });
 $("fit").addEventListener("click", () => { state.fitted = null; refreshView(); });
-document.addEventListener("keydown", (e) => {
-  if (state.tab !== "layers" || e.target.matches("input[type=text], select")) return;
+// Keys for a layer pane that has focus: Up/Down and Page Up/Down change the layer, + and −
+// zoom, 0 fits the plate, Shift with an arrow moves the view. Only on the canvas itself: the
+// same keys anywhere else keep scrolling the page or working the control in focus.
+$("canvases").addEventListener("keydown", (e) => {
+  if (!e.target.matches || !e.target.matches("canvas") || e.altKey || e.ctrlKey || e.metaKey) return;
   const slider = $("layer");
-  if (e.key === "ArrowUp" || e.key === "PageUp") { state.layer = Math.min(+slider.max, (state.layer || 0) + 1); refreshView(); e.preventDefault(); }
-  if (e.key === "ArrowDown" || e.key === "PageDown") { state.layer = Math.max(0, (state.layer || 0) - 1); refreshView(); e.preventDefault(); }
+  const step = { ArrowUp: 1, PageUp: 10, ArrowDown: -1, PageDown: -10 }[e.key];
+  if (e.shiftKey && e.key.startsWith("Arrow")) {
+    const d = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, 1], ArrowDown: [0, -1] }[e.key];
+    view.pan(d[0], d[1]);
+  } else if (step) {
+    if (slider.disabled) return;
+    state.layer = Math.max(0, Math.min(+slider.max, (state.layer || 0) + step));
+    refreshView();
+  } else if (e.key === "+" || e.key === "=") view.zoom(1.25);
+  else if (e.key === "-" || e.key === "_") view.zoom(0.8);
+  else if (e.key === "0") { state.fitted = null; refreshView(); }
+  else return;
+  e.preventDefault();
 });
 
 // ---- try a change -------------------------------------------------------------------
@@ -679,7 +715,10 @@ function setRowSetting(row, s) {
   }
   row.querySelector(".now").textContent = `Now ${valueText(s)}, ${sourceText(s.source)}` +
     (s.default != null && s.default !== now ? `. The preset's default: ${valueText(s, s.default)}` : "");
-  row.querySelector(".now").title = s.tooltip || "";
+  // what the setting does, in the slicer's own words: readable text, not a hover-only title
+  const help = row.querySelector(".try-help");
+  help.hidden = !s.tooltip;
+  help.querySelector("p").textContent = s.tooltip || "";
 }
 
 function addTryRow() {
@@ -691,12 +730,16 @@ function addTryRow() {
         <span class="ps-name">Choose a setting</span><span class="ps-path"></span></button></div>
     <div class="field"><span>New value</span><span class="v-wrap"><input type="text" class="v" aria-label="New value" disabled></span></div>
     <button type="button" class="icon" aria-label="Remove this setting">✕</button>
-    <div class="now"></div>`;
+    <div class="now"></div>
+    <details class="try-help" hidden><summary>What this setting does</summary><p></p></details>`;
   const btn = row.querySelector(".pick-setting");
   btn.onclick = async () => {
     try {
       const data = await loadSettings();
-      openPicker(btn, data, row.dataset.key, (s) => { setRowSetting(row, s); row.querySelector(".v").focus(); });
+      // the list is laid out as Bambu Studio's Process tab; say so when the project is another slicer's
+      const sl = state.project.slicer;
+      const note = sl && sl.id !== "bambu" ? `Arranged and named as in Bambu Studio's Process tab; ${sl.name} may name or place a setting differently.` : "";
+      openPicker(btn, data, row.dataset.key, (s) => { setRowSetting(row, s); row.querySelector(".v").focus(); }, note);
     } catch (e) {
       $("try-error").textContent = e.message;
     }

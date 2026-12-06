@@ -226,14 +226,14 @@ function differences(d) {
     s.rows.push(r);
   }
   const seen = new Set();
-  const body = sections.map((s) => `<tr class="ov-head"><th colspan="${measured ? 4 : 3}">${esc(s.head)}</th></tr>` + s.rows.map((r) => {
+  const body = sections.map((s) => `<tbody><tr class="ov-head"><th scope="rowgroup" colspan="${measured ? 4 : 3}">${esc(s.head)}</th></tr>` + s.rows.map((r) => {
     const first = !seen.has(r.key);
     seen.add(r.key);
     const g = groups[r.key];
     const eff = measured ? `<td class="ov-eff">${first && g ? (g.effect ? effectText(g.effect) : g.status === "error" ? '<span class="bad">failed</span>' : g.status ? '<span class="muted">slicing…</span>' : "") : ""}</td>` : "";
     return `<tr><td>${esc(r.name)}${r.scope !== "print-wide" ? `<div class="muted small">${esc(r.scope === "part" ? `part ${r.where}` : r.where)}</div>` : ""}</td>
       <td>${esc(r.now)}</td><td class="muted">${esc(r.default ?? "?")}</td>${eff}</tr>`;
-  }).join("")).join("");
+  }).join("") + `</tbody>`).join("");
   const per = d.per_slice_s;
   const todo = d.groups.filter((g) => !g.status).length;
   const button = todo ? `<button type="button" class="ghost" id="ov-explain">Measure what each setting does</button>
@@ -245,7 +245,7 @@ function differences(d) {
       ${measured ? "“On its own” is the file against itself with only that setting at the default: what this setting does here. A setting changed in several places is measured with all of them at the default, on its first row. Effects don't add up exactly when settings interact; strength is a flat-part proxy." : "Measure them to see which ones make the difference."}</p>
     <div class="d-actions">${button}${progress}${failed ? ` <span class="bad small">${failed} failed to slice</span>` : ""}</div>
     <p id="ov-explain-error" class="error" role="alert"></p>
-    <div class="chart"><table class="table ov-table"><tr><th>Setting</th><th>This file</th><th>Default</th>${measured ? "<th>On its own</th>" : ""}</tr>${body}</table></div>
+    <div class="chart"><table class="table ov-table"><thead><tr><th scope="col">Setting</th><th scope="col">This file</th><th scope="col">Default</th>${measured ? `<th scope="col">On its own</th>` : ""}</tr></thead>${body}</table></div>
   </section>`;
 }
 

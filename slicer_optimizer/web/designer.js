@@ -1,7 +1,7 @@
 // The designer tab: pick settings to search, run them through the real slicer,
 // and choose a point on the Pareto front with importance sliders and limits.
 import { fmtTime, fmtDelta } from "./charts.js";
-import { escapeHtml as esc, keepFocus, latest, pollEvery, seg, withButton } from "./shared.js";
+import { escapeHtml as esc, keepFocus, latest, pollEvery, seg, term, withButton } from "./shared.js";
 
 const NS = "http://www.w3.org/2000/svg";
 const svgEl = (tag, attrs = {}, parent) => {
@@ -92,9 +92,9 @@ function knobList() {
 function renderKnobs(app) {
   const box = document.getElementById("d-knobs");
   box.innerHTML = ui.catalog.knobs.map((k) => `
-    <div class="d-knob" title="${esc((k.explain || "") + (k.note ? " " + k.note : ""))}">
+    <div class="d-knob">
       <label class="check"><input type="checkbox" data-key="${esc(k.key)}" ${ui.checked.has(k.key) ? "checked" : ""}>
-        ${esc(k.label)}${k.scope === "print-wide" ? ' <span class="muted small">(print-wide)</span>' : ""}</label>
+        ${term(k.label, (k.explain || "") + (k.note ? " " + k.note : ""))}${k.scope === "print-wide" ? ' <span class="muted small">(print-wide)</span>' : ""}</label>
       <input type="text" data-values="${esc(k.key)}" value="${esc(ui.values[k.key])}" aria-label="Values for ${esc(k.label)}">
       <span class="muted small">now ${esc(k.current ?? "varies")}</span>
     </div>`).join("");
@@ -265,6 +265,7 @@ function renderResults(app) {
       </div>
       <div class="d-plot" id="d-plot"></div>
       <div id="d-picked" class="d-picked"></div>
+      <div id="d-table"></div>
       <div id="d-tornado"></div>`;
     box.querySelector("#d-maxtime").oninput = (e) => { ui.limits.maxTime = e.target.value; ui.manual = false; renderResults(app); };
     box.querySelector("#d-minstiff").oninput = (e) => { ui.limits.minStiffness = e.target.value; ui.manual = false; renderResults(app); };
@@ -295,7 +296,30 @@ function renderResults(app) {
   ui.resultsSig = sig;
   drawScatter(app, pts, baseGoals);
   keepFocus(document.getElementById("d-picked"), () => renderPicked(app, pts, baseGoals));
+  keepFocus(document.getElementById("d-table"), () => renderTable(app, pts));
   renderTornado(s, baseGoals);
+}
+
+// The chart's candidates as a table: what each dot is and how it stands, readable without a
+// pointer, with a button to pick one (what a click on its dot does).
+function renderTable(app, pts) {
+  const box = document.getElementById("d-table");
+  if (!pts.length) { box.innerHTML = ""; return; }
+  const goals = Object.keys(ui.catalog.goals).filter((g) => pts.some((p) => p[g] != null));
+  const weighted = Object.entries(ui.weights).filter(([g, w]) => w > 0 && pts.every((p) => p[g] != null)).map(([g]) => g);
+  const front = pareto(pts, weighted.length ? weighted : ["time_s", ui.yGoal]);
+  const ok = feasibleIdx(pts);
+  const order = pts.map((p, i) => i).sort((a, b) => pts[a].time_s - pts[b].time_s);
+  const rows = order.map((i) => {
+    const p = pts[i], picked = p.c.run_id === ui.picked;
+    const stands = !ok[i] ? "outside your limits" : front[i] ? "on the front: nothing beats it on every goal" : "beaten on every goal by another";
+    return `<tr class="${picked ? "d-row-on" : ""}"><td>${esc(p.c.label)}</td>${goals.map((g) => `<td>${goalValue(g, p[g])}</td>`).join("")}
+      <td>${stands}</td><td><button type="button" class="link" data-pick="${esc(p.c.run_id)}" aria-pressed="${picked}">${picked ? "Picked" : "Pick"}</button></td></tr>`;
+  }).join("");
+  box.innerHTML = `<details class="d-cands" ${ui.tableOpen ? "open" : ""}><summary>The ${pts.length} candidates as a table</summary>
+    <div class="chart"><table class="table d-ctable"><tr><th>Settings</th>${goals.map((g) => `<th>${esc(ui.catalog.goals[g].label)}</th>`).join("")}<th>How it stands</th><th><span class="visually-hidden">Pick</span></th></tr>${rows}</table></div></details>`;
+  box.querySelector("details").ontoggle = (e) => { ui.tableOpen = e.target.open; };
+  for (const b of box.querySelectorAll("[data-pick]")) b.onclick = () => { ui.picked = b.dataset.pick; ui.manual = true; renderResults(app); };
 }
 
 function renderWeights(app, goalsAvail) {
@@ -306,7 +330,7 @@ function renderWeights(app, goalsAvail) {
   box.innerHTML = goalsAvail.map((g) => {
     const meta = ui.catalog.goals[g];
     const tag = meta.source === "proxy" && !/proxy/i.test(meta.label) ? " (proxy)" : "";
-    return `<label class="field d-weight" title="${esc(meta.explain || "")}">${esc(meta.label)}${tag}: matters
+    return `<label class="field d-weight"><span>${term(meta.label + tag, meta.explain)}: matters</span>
       <input type="range" min="0" max="10" step="1" value="${Number(ui.weights[g]) || 0}" data-goal="${esc(g)}"><output>${Number(ui.weights[g]) || 0}</output></label>`;
   }).join("");
   for (const r of box.querySelectorAll("input[type=range]")) r.oninput = () => {
@@ -332,7 +356,7 @@ function drawScatter(app, pts, baseGoals) {
   const [y0, y1] = pad(Math.min(...ys), Math.max(...ys));
   const X = (v) => m.l + ((v - x0) / (x1 - x0)) * iw;
   const Y = (v) => m.t + ih - ((v - y0) / (y1 - y0)) * ih;
-  const svg = svgEl("svg", { width, height, role: "img", "aria-label": "Candidates: print time against the chosen goal" }, box);
+  const svg = svgEl("svg", { width, height, role: "img", "aria-label": "Candidates: print time against the chosen goal. The same candidates are in the table below the chart." }, box);
   for (let k = 0; k <= 4; k++) {
     const v = y0 + ((y1 - y0) * k) / 4;
     svgEl("line", { x1: m.l, x2: m.l + iw, y1: Y(v), y2: Y(v), class: "axis" }, svg);

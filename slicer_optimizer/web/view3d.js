@@ -16,8 +16,8 @@ function start(app) {
       <label class="slider"><span>To layer</span><input type="range" id="v3-hi" min="1" max="1" value="1"><output id="v3-hi-out"></output></label>
       <label class="check"><input type="checkbox" id="v3-seams" aria-label="Show seams"> Seams</label>
     </div>
-    <div class="v3-wrap"><canvas id="v3"></canvas><div class="v3-note" id="v3-note"></div></div>
-    <p class="muted small">Drag to orbit, right-drag to pan, scroll to zoom. Lines follow the extrusion paths, colored by feature; white dots are where outer walls start (seams).</p>`;
+    <div class="v3-wrap"><canvas id="v3" tabindex="0" role="application" aria-label="3D view of the toolpaths. Arrow keys move the view, Shift with an arrow turns it, plus and minus zoom."></canvas><div class="v3-note" id="v3-note" role="status"></div></div>
+    <p class="muted small">Drag to orbit, right-drag to pan, scroll to zoom. With the keyboard, focus the view: the arrow keys move it, Shift with an arrow turns it, + and − zoom. Lines follow the extrusion paths, colored by feature; white dots are where outer walls start (seams).</p>`;
   section.querySelector("#v3-run").onchange = (e) => { ui.which = e.target.value; render(app); };
   section.querySelector("#v3-lo").oninput = (e) => { ui.lo = +e.target.value; if (ui.lo > ui.hi) { ui.hi = ui.lo; section.querySelector("#v3-hi").value = ui.hi; } range(); };
   section.querySelector("#v3-hi").oninput = (e) => { ui.hi = +e.target.value; if (ui.hi < ui.lo) { ui.lo = ui.hi; section.querySelector("#v3-lo").value = ui.lo; } range(); };
@@ -48,6 +48,16 @@ function setup() {
   ui.camera.up.set(0, 0, 1);
   ui.controls = new OrbitControls(ui.camera, canvas);
   ui.controls.addEventListener("change", frame);
+  // keyboard: OrbitControls' own arrow keys (move; with Shift, turn) on the canvas, and zoom here
+  if (ui.controls.listenToKeyEvents) ui.controls.listenToKeyEvents(canvas);
+  canvas.addEventListener("keydown", (e) => {
+    const k = { "+": 0.8, "=": 0.8, "-": 1.25, "_": 1.25 }[e.key];
+    if (!k) return;
+    ui.camera.position.sub(ui.controls.target).multiplyScalar(k).add(ui.controls.target);
+    ui.controls.update();
+    frame();
+    e.preventDefault();
+  });
   new ResizeObserver(() => frame()).observe(canvas);
 }
 

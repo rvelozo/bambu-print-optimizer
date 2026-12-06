@@ -10,7 +10,7 @@ const TRAV = 5;   // x0 y0 x1 y1 time
 const TOOL = 10;
 const NO_TOOL = 255;
 // A lighter plate when lines are drawn in their filament's color: black filament on the dark plate is invisible
-const FILAMENT_PLATE = { bg: "#8f949b", grid: "#9da2a9" };
+const FILAMENT_PLATE = { bg: "#8f949b", grid: "#9da2a9", ink: "#1e1b16" };  // dark text on the gray plate (5.6:1)
 
 // What the pointer is over, as the tooltip's markup. The feature is a tag read from the G-code:
 // text from the file, so it is escaped here.
@@ -104,6 +104,19 @@ export class LayerView {
     });
   }
 
+  // Keyboard pan (in eighths of the pane) and zoom about the pane's middle
+  pan(dx, dy) {
+    const c = this.canvases[0];
+    this.view.cx += (dx * (c.clientWidth || 600)) / 8 / this.view.scale;
+    this.view.cy += (dy * (c.clientHeight || 400)) / 8 / this.view.scale;
+    this.redraw();
+  }
+
+  zoom(k) {
+    this.view.scale = Math.max(0.5, Math.min(400, this.view.scale * k));
+    this.redraw();
+  }
+
   toScreen(x, y, w, h) {
     const v = this.view;
     return [(x - v.cx) * v.scale + w / 2, h / 2 - (y - v.cy) * v.scale];
@@ -184,8 +197,9 @@ export class LayerView {
     const candidates = [0.5, 1, 2, 5, 10, 20, 50, 100];
     const mm = candidates.find((m) => m * v.scale >= 60) || 100;
     const px = mm * v.scale;
-    ctx.strokeStyle = "#e9e1cf";
-    ctx.fillStyle = "#e9e1cf";
+    const ink = this.plateColors().ink || "#e9e1cf";
+    ctx.strokeStyle = ink;
+    ctx.fillStyle = ink;
     ctx.lineWidth = 2;
     ctx.beginPath();
     ctx.moveTo(w - 16 - px, h - 16);

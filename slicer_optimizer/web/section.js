@@ -36,11 +36,12 @@ function start(app) {
         <select id="s-exag"><option value="auto" selected>Auto</option><option>1</option><option>2</option><option>4</option><option>8</option><option>16</option></select></label>
     </div>
     <div class="s-top">
-      <canvas id="s-map" class="s-map" aria-label="Top view: click to place the cut"></canvas>
+      <canvas id="s-map" class="s-map" role="img" aria-label="Top view of the plate with the cut line. Click to place the cut, or use the Position slider."></canvas>
       <div id="s-props" class="s-props"></div>
     </div>
     <p id="s-error" class="error" role="alert"></p>
     <div id="s-panes"></div>
+    <div id="s-text"></div>
     <p class="muted small">Spans are beads cut by the plane at their sliced width (centre ± half the line width). Gaps between them are clearances as sliced, not as printed; real lines spread a little.</p>`;
   section.querySelector("#s-axis").onchange = (e) => { ui.axis = e.target.value; ui.at = null; render(app); };
   section.querySelector("#s-exag").onchange = (e) => { ui.exag = e.target.value === "auto" ? "auto" : +e.target.value; repaint(); };
@@ -73,6 +74,7 @@ function clear(a) {
   const c = document.getElementById("s-map");
   if (c && c.getContext) c.getContext("2d").clearRect(0, 0, c.width, c.height);
   document.getElementById("s-props").innerHTML = "";
+  document.getElementById("s-text").innerHTML = "";
   document.getElementById("s-pos-out").textContent = "";
   document.getElementById("s-error").textContent = "";
   document.getElementById("s-panes").innerHTML = `<p class="muted">${
@@ -177,14 +179,14 @@ function draw(app) {
   const panes = document.getElementById("s-panes");
   const runs = [app.runById(app.state.A), app.runById(app.state.B)].filter((r) => r && ui.data[r.id]);
   if (!runs.length) return;  // nothing sliced to cut: clear() has said so
-  panes.innerHTML = runs.map((r, k) => `<figure class="s-pane"><figcaption>${k ? "B" : "A"}: ${esc(r.label)}</figcaption><canvas data-run="${esc(r.id)}"></canvas></figure>`).join("");
+  panes.innerHTML = runs.map((r, k) => `<figure class="s-pane"><figcaption>${k ? "B" : "A"}: ${esc(r.label)}</figcaption><canvas data-run="${esc(r.id)}" role="img" aria-label="Section through run ${k ? "B" : "A"}, layer by layer. Its widths and gaps are listed as text below."></canvas></figure>`).join("");
   const all = runs.map((r) => ui.data[r.id]);
   let lo = Infinity, hi = -Infinity, ztop = 0;
   for (const s of all) for (const l of s.layers) {
     for (const sp of l.spans) { lo = Math.min(lo, sp[0]); hi = Math.max(hi, sp[1]); }
     ztop = Math.max(ztop, l.z);
   }
-  if (!isFinite(lo)) { panes.innerHTML = `<p class="muted">The cut misses the part here; move it.</p>`; props(app, runs); return; }
+  if (!isFinite(lo)) { panes.innerHTML = `<p class="muted">The cut misses the part here; move it.</p>`; props(app, runs); document.getElementById("s-text").innerHTML = ""; return; }
   if (!ui.view) ui.view = { lo: lo - 1, hi: hi + 1 };
   ui.ztop = ztop;
   for (const canvas of panes.querySelectorAll("canvas")) {
@@ -193,6 +195,46 @@ function draw(app) {
     attach(canvas, sec, ztop, app);
   }
   props(app, runs);
+  textView(app, runs);
+}
+
+// One layer of a cut as text: each stretch of material (touching beads joined), what it is made
+// of, and the gap to the next one. What hovering the picture tells, without a pointer.
+export function stretches(sec, layer) {
+  const out = [];
+  const spans = [...layer.spans].sort((p, q) => p[0] - q[0]);
+  for (const [a, b, f] of spans) {
+    const last = out[out.length - 1];
+    const name = sec.features[f] ?? "Unknown";
+    if (last && a <= last.to) { last.to = Math.max(last.to, b); if (!last.features.includes(name)) last.features.push(name); }
+    else out.push({ from: a, to: b, features: [name] });
+  }
+  return out.map((s, i) => ({ ...s, width: s.to - s.from, gapAfter: i + 1 < out.length ? out[i + 1].from - s.to : null }));
+}
+
+function textView(app, runs) {
+  const box = document.getElementById("s-text");
+  const first = ui.data[runs[0].id];
+  const layers = first.layers.filter((l) => l.spans.length);
+  if (!layers.length) { box.innerHTML = ""; return; }
+  if (!layers.some((l) => l.index === ui.textLayer)) ui.textLayer = layers[Math.floor(layers.length / 2)].index;
+  box.innerHTML = `<details class="s-text" ${ui.textOpen ? "open" : ""}><summary>Widths and gaps as text</summary>
+    <label class="field inline"><span>Layer</span><input type="number" id="s-text-layer" class="num" min="${layers[0].index}" max="${layers[layers.length - 1].index}" value="${ui.textLayer}"></label>
+    <div id="s-text-rows"></div></details>`;
+  box.querySelector("details").ontoggle = (e) => { ui.textOpen = e.target.open; };
+  const rows = () => {
+    document.getElementById("s-text-rows").innerHTML = runs.map((r, k) => {
+      const sec = ui.data[r.id];
+      const layer = sec.layers.find((l) => l.index === ui.textLayer);
+      if (!layer || !layer.spans.length) return `<p class="muted small">${k ? "B" : "A"}: the cut meets no material on layer ${esc(ui.textLayer)}.</p>`;
+      const body = stretches(sec, layer).map((s) => `<tr><td>${esc(s.features.join(", "))}</td><td>${s.from.toFixed(2)}</td><td>${s.to.toFixed(2)}</td>
+        <td>${fmtMm(s.width)}</td><td>${s.gapAfter == null ? "–" : fmtMm(s.gapAfter)}</td></tr>`).join("");
+      return `<table class="table"><caption>${k ? "B" : "A"}: layer ${esc(layer.index)}, z ${layer.z.toFixed(2)} mm, along ${ui.axis === "x" ? "y" : "x"}</caption>
+        <tr><th>Material</th><th>From (mm)</th><th>To (mm)</th><th>Width</th><th>Gap to the next</th></tr>${body}</table>`;
+    }).join("");
+  };
+  document.getElementById("s-text-layer").oninput = (e) => { ui.textLayer = +e.target.value; rows(); };
+  rows();
 }
 
 function repaint() {
@@ -272,7 +314,7 @@ function props(app, runs) {
     if (a > 0) ratio = `<p>B is <strong>${((100 * b) / a).toFixed(1)}%</strong> as stiff as A in this section (bending out of the plate), assuming perfect layer bonding.</p>`;
   }
   box.innerHTML = `<table class="table"><tr><th></th><th>Material</th><th>Centroid height</th><th>Bending stiffness I</th></tr>${rows}</table>${ratio}
-    <p class="muted small">Hover the section for line widths and gaps. Scroll to zoom, drag to pan.</p>`;
+    <p class="muted small">Hover the section for line widths and gaps, or open "Widths and gaps as text" below it. Scroll to zoom, drag to pan.</p>`;
 }
 
 if (window.slicerApp) start(window.slicerApp);

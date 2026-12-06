@@ -1,7 +1,11 @@
 """Per-layer data for the browser: summaries plus compact binary toolpaths.
 
 Built once per slice from its G-code (gcode.analyze) and stored next to the
-slice in the cache as analysis-v{VERSION}.json and layers-v{VERSION}.bin.
+slice in the cache as analysis-v{VERSION}.json and layers-v{VERSION}.bin. The
+.bin is written first and the JSON last, each through a temporary file of its
+own that replaces it in one step, and the JSON records the .bin's size: a JSON
+that doesn't parse or a .bin of another size is rebuilt from the G-code, never
+served. A build removes the files earlier versions left in the folder.
 
 Binary layout: for each layer, extrusion segments then travel moves, float32
 in the machine's byte order (little-endian wherever the app runs; the page reads
@@ -28,12 +32,15 @@ without supports, tower, skirt, brim and priming lines: what the strength proxy
 from __future__ import annotations
 
 import json
+import os
+import re
+import tempfile
 import time
 import math
 from array import array
 from pathlib import Path
 
-from . import fmt, gcode, quality
+from . import fmt, gcode, quality, stores
 
 VERSION = 14
 MERGE_WIDTH_MM = 0.02
@@ -48,6 +55,7 @@ OTHER = ("Custom", "Undefined", "Skirt", "Brim", "Flush")
 KINDS = ("part", "tower", "support", "other")
 ASSUMED_DENSITY = 1.24  # g/cm³ (PLA): used, and flagged, for a filament the G-code gives no density for
 QUALITY_FOR = ("bambu",)  # whose plates get the quality proxy: only Bambu Studio projects have tabs that read it
+STALE_TEMP_S = 3600       # a temporary file this old belongs to a build that died
 TRAVEL_FIELDS = ["x0", "y0", "x1", "y1", "time"]
 
 
@@ -370,6 +378,7 @@ def build(a: gcode.Analysis, with_quality: bool = True) -> tuple[dict, bytes]:
         "segments": {"raw": raw_segments, "merged": merged_segments, "travel": len(a.tx0)},
         "quality": quality.measure(a) if with_quality else None,
         "layers": layers,
+        "bin_bytes": len(out) * out.itemsize,  # the toolpath blob's size, checked when the two files are read back
     }
     return analysis, out.tobytes()
 
@@ -431,10 +440,67 @@ def paths(folder: Path, plate: int) -> tuple[Path, Path, Path]:
     return (folder / f"plate_{plate}.gcode.gz", folder / f"analysis-v{VERSION}.json", folder / f"layers-v{VERSION}.bin")
 
 
+# What a build leaves or left in a slice's folder: the two files of any version (the .tmp is how
+# versions up to 13 wrote the .bin), and the temporary files of a build in progress.
+_VERSIONED = re.compile(r"(?:analysis-v(\d+)\.json|layers-v(\d+)\.(?:bin|tmp))")
+_TEMP = re.compile(r"\.(?:analysis|layers)-v\d+\.(?:json|bin)\..*\.tmp")
+
+
+def _stored(ajson: Path, abin: Path) -> dict | None:
+    """The analysis kept in the folder, or None when there is none to use: a file is missing, the
+    JSON doesn't parse (a write cut short), it is another version's, or the .bin isn't the size the
+    JSON says. None means "read the G-code again", so a damaged pair heals itself."""
+    try:
+        analysis = json.loads(ajson.read_text())
+        size = abin.stat().st_size
+    except (OSError, ValueError):
+        return None
+    if not isinstance(analysis, dict) or analysis.get("version") != VERSION or analysis.get("bin_bytes") != size:
+        return None
+    return analysis
+
+
+def _replace_with(path: Path, data: bytes) -> None:
+    """Write path in one step, through a temporary file of this write's own: a reader never sees
+    half a file, and two builds of the same slice (the app and the command line) don't share one."""
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _drop_superseded(folder: Path) -> None:
+    """Remove what earlier versions of this module left in the folder, and temporary files of builds
+    that died. Nothing reads another version's analysis, and an owl's is 156 MB. A newer version's
+    files stay: they belong to a newer app using the same cache."""
+    now = time.time()
+    try:
+        entries = list(folder.iterdir())
+    except OSError:
+        return
+    for f in entries:
+        try:
+            m = _VERSIONED.fullmatch(f.name)
+            if m and int(m.group(1) or m.group(2)) < VERSION:
+                f.unlink()
+            elif _TEMP.fullmatch(f.name) and now - f.stat().st_mtime > STALE_TEMP_S:
+                f.unlink()
+        except OSError:
+            pass  # gone already, or not ours to remove: the next build tries again
+
+
 def load_or_build(folder: Path, plate: int) -> dict:
     gz, ajson, abin = paths(folder, plate)
-    if ajson.exists() and abin.exists():
-        return json.loads(ajson.read_text())
+    analysis = _stored(ajson, abin)
+    if analysis is not None:
+        return analysis
     if not gz.exists():
         raise FileNotFoundError(f"no G-code for plate {plate} in {folder}")
     t0 = time.monotonic()
@@ -442,16 +508,31 @@ def load_or_build(folder: Path, plate: int) -> dict:
     analysis, blob = build(a, with_quality=a.producer in QUALITY_FOR)
     # what reading this G-code took, kept so estimates stay right when it's read from here next time
     analysis["build_s"] = round(time.monotonic() - t0, 2)
-    tmp = abin.with_suffix(".tmp")
-    tmp.write_bytes(blob)
-    tmp.replace(abin)
-    ajson.write_text(json.dumps(analysis))
+    _replace_with(abin, blob)
+    try:
+        # last, and whole: its presence says the pair is complete. NaN or infinity would be written
+        # as text a browser can't parse, so an analysis holding one is refused here, with its name.
+        stores.write_json(ajson, analysis, indent=None, allow_nan=False)
+    except ValueError as e:
+        raise ValueError(f"the analysis of plate {plate} holds a number that isn't finite ({e})") from e
+    _drop_superseded(folder)
     return analysis
 
 
+class NoSuchLayer(IndexError, ValueError):
+    """A layer index outside the analysis. Both an IndexError (it is one) and a ValueError (what the
+    app's routes answer as a bad request)."""
+
+
 def layer_blob(folder: Path, plate: int, analysis: dict, index: int) -> bytes:
-    """One layer's segments: uint32 ext_count, uint32 travel_count, then the floats."""
+    """One layer's segments: uint32 ext_count, uint32 travel_count, then the floats.
+
+    Only for a layer the analysis has: a negative index would count from the end
+    and hand back another layer than the one asked for."""
     _, _, abin = paths(folder, plate)
+    count = len(analysis["layers"])
+    if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < count:
+        raise NoSuchLayer(f"no layer {index!r}: this plate has layers 0 to {count - 1}")
     layer = analysis["layers"][index]
     n_ext, n_tr = layer["ext_count"], layer["travel_count"]
     start = layer["ext_offset"] * 4

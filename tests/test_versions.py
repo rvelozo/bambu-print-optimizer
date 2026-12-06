@@ -229,6 +229,37 @@ class MetricsFromTheCache(Base):
             self.assertEqual((r["status"], r["metrics"]["v"], r["folder"]), ("done", self.server.METRICS_VERSION, folders[r["id"]]))
             self.assertEqual(r["metrics"]["total_s"], 5017.0 if r["plate"] == 1 else 5018.0)
 
+    def test_metrics_say_which_presets_a_re_base_couldnt_load(self):
+        # from a fresh slice, and again when the metrics are recomputed from the run's own folder
+        missing = ["filament 2 Some PLA"]
+        fake = self.fake
+
+        def slice_bytes(data, plate, repeats=1, **kw):
+            res = fake(data, plate, repeats, **kw)
+            res.rebase_missing = list(missing)
+            return res
+
+        load_result = self.server.slicing.load_result
+
+        def own_slice(folder, plate):
+            res = load_result(folder, plate)
+            res.rebase_missing = list(missing)
+            return res
+
+        with mock.patch.object(self.server.slicing, "slice_bytes", slice_bytes):
+            app = self.hub.open(self.file)
+            self.work(app)
+        self.assertEqual({tuple(r["metrics"]["rebase_missing"]) for r in app.runs.runs.values()}, {tuple(missing)})
+        self.stale_metrics(app)
+        for r in app.runs.runs.values():
+            r["metrics"].pop("rebase_missing")
+        with mock.patch.object(self.server.slicing, "load_result", own_slice), \
+                mock.patch.object(self.server.slicing, "slice_bytes", side_effect=AssertionError("sliced")):
+            app.load()
+            self.work(app)
+        for r in app.runs.runs.values():
+            self.assertEqual((r["metrics"]["v"], r["metrics"]["rebase_missing"]), (14, missing))
+
     def test_a_slice_the_cache_lost_is_sliced_again(self):
         app = self.hub.open(self.file)
         self.work(app)

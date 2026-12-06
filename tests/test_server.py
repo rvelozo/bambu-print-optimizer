@@ -1,6 +1,8 @@
 """The local app: its HTTP layer, and its API against the real v7 project (slices come from the cache)."""
 
+import base64
 import contextlib
+import hashlib
 import http.client
 import importlib
 import io
@@ -58,7 +60,15 @@ class Http(unittest.TestCase):
             data = r.read()
         finally:
             c.close()
+        self.headers = r.headers  # of the last answer
         return r.status, json.loads(data) if data and "json" in r.headers.get("Content-Type", "") else data
+
+    def done_run(self, app, **more):
+        """A finished run without slicing: what the layer and print-log routes need to exist."""
+        run = app.runs.current()[0]
+        app.runs.update(run["id"], status="done", folder=self.data.name, bambu_studio=paths.studio_version(),
+                        metrics={"total_s": 3600.0, "grams": 50.0, "filament": "PLA"}, **more)
+        return run
 
     def test_a_burst_of_connections_is_answered(self):
         # The project page asks for 13 module files at once, one connection each (HTTP/1.0).
@@ -153,6 +163,142 @@ class Http(unittest.TestCase):
             with open(copy / "catalog.json", "a") as f:
                 f.write("\n")
             self.assertNotEqual(self.server.code_fingerprint(), same)
+
+    def test_every_answer_limits_what_a_page_can_do(self):
+        # A name or a color from a project file that got into the page as markup could run script
+        # there and call the app; another site could frame the app and have its buttons clicked.
+        self.serve()
+        html = (self.server.WEB / "index.html").read_text()
+        for method, path, code in (("GET", "/", 200), ("GET", "/p/0123456789abcdef/", 200), ("GET", "/web/app.js", 200),
+                                   ("GET", "/api/health", 200), ("GET", "/nothing", 404), ("POST", "/api/quit?", 403),
+                                   ("PUT", "/api/projects", 501)):
+            evil = {"Origin": "https://evil.example"} if code == 403 else {}
+            self.assertEqual(self.request(method, path, headers=evil)[0], code, path)
+            h = self.headers
+            self.assertEqual((h["X-Content-Type-Options"], h["X-Frame-Options"], h["Referrer-Policy"]),
+                             ("nosniff", "DENY", "no-referrer"), path)
+            policy = dict(part.strip().split(" ", 1) for part in h["Content-Security-Policy"].split(";"))
+            self.assertEqual(policy["default-src"], "'self'", path)
+            self.assertEqual(policy["frame-ancestors"], "'none'", path)
+            self.assertEqual((policy["object-src"], policy["base-uri"], policy["form-action"]), ("'none'", "'none'", "'self'"))
+            self.assertEqual(policy["connect-src"], "'self'")
+            self.assertEqual(policy["style-src"], "'self' https://fonts.googleapis.com")
+            self.assertEqual(policy["font-src"], "https://fonts.gstatic.com")
+            self.assertEqual(policy["img-src"], "'self' data: blob:")
+            script = policy["script-src"].split()
+            self.assertNotIn("'unsafe-inline'", script)
+            self.assertEqual(script[:2], ["'self'", "https://cdn.jsdelivr.net"])
+            # the one inline block the project page has, its import map, by its hash
+            if '<script type="importmap">' in html:
+                block = html.split('<script type="importmap">', 1)[1].split("</script>", 1)[0]
+                digest = base64.b64encode(hashlib.sha256(block.encode()).digest()).decode()
+                self.assertEqual(script[2:], [f"'sha256-{digest}'"], path)
+            else:
+                self.assertEqual(script[2:], [], path)
+
+    def test_the_policy_follows_the_page_on_disk(self):
+        # the pages are read from disk on every request, so the import map can change under a running app
+        import shutil
+        web = Path(self.data.name) / "web"
+        shutil.copytree(self.server.WEB, web)
+        with mock.patch.object(self.server, "WEB", web):
+            page = web / "index.html"
+            page.write_text('<html><script type="importmap">\r\n{"imports": {}}\r\n</script></html>')
+            digest = base64.b64encode(hashlib.sha256(b'\n{"imports": {}}\n').digest()).decode()  # line ends as a browser reads them
+            self.assertIn(f"script-src 'self' https://cdn.jsdelivr.net 'sha256-{digest}';", self.server.content_security_policy())
+            page.write_text("<html><body>no import map</body></html>")
+            self.assertIn("script-src 'self' https://cdn.jsdelivr.net;", self.server.content_security_policy())
+            page.unlink()
+            self.assertIn("script-src 'self' https://cdn.jsdelivr.net;", self.server.content_security_policy())
+
+    def test_text_says_its_encoding(self):
+        self.serve()
+        for path, ctype in (("/", "text/html; charset=utf-8"), ("/web/app.js", "text/javascript; charset=utf-8"),
+                            ("/web/app.css", "text/css; charset=utf-8"), ("/api/health", "application/json")):
+            self.request("GET", path)
+            self.assertEqual(self.headers["Content-Type"], ctype)
+
+    def test_requests_that_make_no_sense_are_refused_not_crashed_on(self):
+        self.serve()
+        log = io.StringIO()
+        with contextlib.redirect_stderr(log):
+            self.assertEqual(self.request("POST", "/")[0], 404)     # were 500 IndexError
+            self.assertEqual(self.request("DELETE", "/")[0], 404)
+            for body in ("[]", '"x"', "3"):
+                status, res = self.request("POST", "/api/projects", body, {"Content-Type": "application/json"})
+                self.assertEqual((status, res["error"]), (400, "send the request body as a JSON object"), body)
+            c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)  # announces a body it never sends:
+            try:                                                                # refused before any of it is read
+                c.putrequest("POST", "/api/projects")
+                c.putheader("Content-Type", "application/json")
+                c.putheader("Content-Length", str(self.server.MAX_BODY + 1))
+                c.endheaders()
+                r = c.getresponse()
+                self.assertEqual((r.status, json.loads(r.read())["error"]), (400, "the request body is too large"))
+            finally:
+                c.close()
+        self.assertEqual(log.getvalue(), "")  # nothing to trace
+
+    def test_a_project_still_opening_asks_the_page_to_wait(self):
+        # Another request opened it and its file is still being read. These answered 500
+        # ('NoneType' object has no attribute 'plates'): 20 of 21 requests in 170 ms for a 400 MB file.
+        from .fixtures import make_project
+        self.serve()
+        app = self.hub.open(make_project(Path(self.data.name) / "part.3mf"))
+        loading = self.server.App(self.hub, app.path)  # as Hub._create has it while load() runs
+        self.hub.apps[app.id] = loading
+        log = io.StringIO()
+        with contextlib.redirect_stderr(log):
+            for path in ("project", "runs", "prints", "overview?plate=1"):
+                status, res = self.request("GET", f"/api/p/{app.id}/{path}")
+                self.assertEqual((status, res), (503, {"error": "the project is still opening"}), path)
+            status, res = self.request("GET", "/api/projects")
+            self.assertEqual((status, [(p["id"], p["open"]) for p in res["projects"]]), (200, [(app.id, False)]))
+            self.assertEqual(self.request("GET", f"/api/projects/{app.id}/thumbnail")[0], 200)
+        self.assertEqual(log.getvalue(), "")
+        loading.load()
+        self.assertEqual(self.request("GET", f"/api/p/{app.id}/project")[0], 200)
+
+    def test_remove_from_list_takes_only_a_project_id(self):
+        self.serve()
+        victim = Path(self.data.name) / "victim"
+        victim.mkdir()
+        (victim / "project.json").write_text('{"name": "another tool\'s file"}')
+        (Path(self.data.name) / "projects").mkdir(exist_ok=True)
+        status, _ = self.request("DELETE", "/api/projects/..%2Fvictim")
+        self.assertEqual(status, 404)
+        self.assertEqual((victim / "project.json").read_text(), '{"name": "another tool\'s file"}')
+
+    def test_health_says_where_the_code_is(self):
+        self.serve()
+        self.assertEqual(self.request("GET", "/api/health")[1]["package"], str(self.server.PACKAGE.resolve()))
+
+    def test_a_layer_that_isnt_there(self):
+        from .fixtures import make_project
+        self.serve()
+        app = self.hub.open(make_project(Path(self.data.name) / "part.3mf"))
+        run = self.done_run(app)
+        analysis = {"layers": [{"index": 0}, {"index": 1}, {"index": 2}]}
+        asked = []
+        with mock.patch.object(self.server.layers, "load_or_build", lambda folder, plate: analysis), \
+                mock.patch.object(self.server.layers, "layer_blob", lambda folder, plate, an, i: asked.append(i) or b"layer"):
+            for index, code in (("0", 200), ("2", 200), ("3", 404), ("-1", 404), ("99999", 404), ("x", 400)):
+                self.assertEqual(self.request("GET", f"/api/p/{app.id}/runs/{run['id']}/layer/{index}")[0], code, index)
+        self.assertEqual(asked, [0, 2])  # -1 read the last layer; 3 was a 500
+
+    def test_the_print_log_takes_only_real_numbers(self):
+        from .fixtures import make_project
+        self.serve()
+        app = self.hub.open(make_project(Path(self.data.name) / "part.3mf"))
+        run = self.done_run(app)
+        post = lambda **body: self.request("POST", f"/api/p/{app.id}/prints", json.dumps({"run_id": run["id"], **body}),
+                                           {"Content-Type": "application/json"})
+        for body in ({"actual_s": "nan"}, {"actual_s": "1h", "actual_g": "nan"}, {"actual_s": "1h", "actual_g": "inf"},
+                     {"actual_s": "1h", "actual_g": -5}, {"actual_s": -60}, {"actual_s": "1h", "issues": "adhesion"}):
+            self.assertEqual(post(**body)[0], 400, body)
+        self.assertEqual(self.request("GET", f"/api/p/{app.id}/prints")[1]["prints"], [])
+        status, res = post(actual_s="1h02m", actual_g=51.5, issues=["stringing"])
+        self.assertEqual((status, [(p["actual_s"], p["actual_g"]) for p in res["prints"]]), (200, [(3720.0, 51.5)]))
 
     def test_a_server_error_is_logged_with_its_traceback(self):
         self.serve()

@@ -385,7 +385,7 @@ class Overviews:
                 "found": diff["found"], "process": diff["process"], "rows": diff["rows"],
                 "unrecorded": [settings.display_name(k) for k in diff["unrecorded"]],
                 "tuning_changes": len(diff["changes"]), "groups": groups, "per_slice_s": per,
-                "base": {"run_id": (base or {}).get("id"), "status": _state(self.app, base),
+                "base": {"run_id": (base or {}).get("id"), "status": _state(self.app, base), "error": (base or {}).get("error"),
                          "goals": base["goals"] if done(base) else None,
                          "quality": base_metrics.get("quality"), "filament": base_metrics.get("filament")},
                 "ref": {"run_id": (ref or {}).get("id"), "status": _state(self.app, ref), "error": (ref or {}).get("error"),

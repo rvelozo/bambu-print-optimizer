@@ -18,7 +18,9 @@ and recommends a result with the reason for every change. A table shows what
 each setting did alone, so you learn which parameters actually move your part
 and which don't.
 
-It runs on your own computer as a small web app. Your project file is never
+It runs on your own computer as a small web app. Project files downloaded
+from the internet are treated as untrusted: nothing in them is run or shown as
+anything but text. Your project file is never
 changed: variants are new files, byte for byte what was sliced.
 
 Not affiliated with Bambu Lab or Snapmaker.
@@ -68,7 +70,8 @@ Not affiliated with Bambu Lab or Snapmaker.
   record a test print that looked right. The tab makes that test plate from
   your project's own printer, process and filaments: upright columns, one per
   color depth, with bands of each color over the core.
-- **Save** any variant as a new `.3mf` to open in the slicer.
+- **Save** any variant as a new `.3mf` to open in the slicer. The app refuses
+  to save over the project it was opened from, under any spelling of its name.
 - **Log real prints** (time, weight, outcome) and see how far Bambu's
   estimates are from your printer.
 
@@ -128,6 +131,9 @@ you to quit and open it again.
 
 ![The home page: open a project by choosing it, pasting its path or dropping it; recent projects below](docs/images/home.png)
 
+"Remove from list" also stops slicing for that project; its waiting slices
+continue when you open the file again.
+
 To install the `slicer-opt` command instead of running it from the checkout:
 
 ```bash
@@ -174,6 +180,15 @@ instead, or drop files on the page.
 The app keeps its data in `~/.local/share`, `~/.cache` and `~/.local/state`
 on Linux (or the XDG folders), and in `%LOCALAPPDATA%\slicer-optimizer` on
 Windows. `SLICER_OPT_DATA`, `SLICER_OPT_CACHE` and `SLICER_OPT_LOG` move them.
+
+## Keyboard
+
+Every view works without a mouse. The tabs, the plate list and the choice
+buttons take the arrow keys. Focus a chart and Left / Right read one layer at a
+time under it (Enter opens that layer). Focus a layer pane to step through
+layers with Up / Down, pan with Shift and the arrows and zoom with + and −. The
+Designer lists its candidates as a table you can pick from, and Section gives
+its widths and gaps as text.
 
 ## How it measures
 
@@ -259,14 +274,18 @@ The app's features are also commands:
 - **cache** shows the slice cache's size per Bambu Studio version, and how much
   of it runs use. `--prune` removes other versions' slices, unused slices older
   than `--days` and folders left by stopped slices (`--dry-run` lists them);
-  `--clear` removes everything.
+  `--clear` removes every cached slice (`--dry-run` lists what it would
+  remove); it refuses while the app is running.
 
 ## Data and privacy
 
 Everything stays on your computer. The app listens only on 127.0.0.1 and has
 no login, so don't expose it to a network. It reads your `.3mf` files and
 never writes to them. A file dropped on the page is copied into the app's data
-folder. The 3D view loads three.js from cdn.jsdelivr.net. Test print results
+folder. The pages load their fonts from fonts.googleapis.com and
+fonts.gstatic.com, and the 3D view loads three.js from cdn.jsdelivr.net; nothing
+else leaves your computer, and the pages are served with a policy that allows
+no other source. Test print results
 are kept in `calibration.json` in the data folder, for every project.
 
 Snapmaker Orca's command line starts a Sentry crash-reporting session each

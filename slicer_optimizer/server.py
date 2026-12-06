@@ -420,6 +420,7 @@ class App:
             "filament_g": {str(k): round(v, 3) for k, v in res.filament_g.items()},
             # where the plastic goes (counted from the toolpaths), for multi-filament plates
             "tower_g": (analysis.get("filaments") or {}).get("tower_g"),
+            "flush_g": (analysis.get("filaments") or {}).get("flush_g"),
             "support_g": (analysis.get("filaments") or {}).get("support_g"),
             "part_g": (analysis.get("filaments") or {}).get("part_g"),
             "near_cap_s": analysis["flow"]["near_cap_s"] if analysis["flow"]["cap"] else None,
@@ -495,7 +496,7 @@ class App:
             v = pr.print_settings[k]
             if isinstance(v, list) and len(v) > 8:
                 continue
-            item = {"key": k, "print_wide": v, "group": pr.presets.group(k),
+            item = {"key": k, "print_wide": pr.used(k), "group": pr.presets.group(k),  # the value sliced, not only the file's
                     "default": pr.presets.process_default(k)}
             if objs:
                 item["objects"] = {o.id: pr.effective(k, o) for o in objs}

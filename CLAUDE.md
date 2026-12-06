@@ -18,7 +18,15 @@ multi-filament project) point at copies; otherwise they skip.
 - Every number shown to the user comes from the real slicer or is labelled as
   an estimate. Never present a guessed effect as a measurement.
 - Never write to the user's project file. Variants are new files, and a saved
-  variant is byte-for-byte the file that was sliced.
+  variant is byte-for-byte the file that was sliced. The check is
+  `paths.same_file`, not a comparison of paths: on macOS `Lid.3mf` and
+  `lid.3mf` are one file.
+- Text from a project file is never trusted on the page: every string is
+  escaped where it is inserted (`shared.js` `esc`), colors are kept only as
+  `#RRGGBB` / `#RRGGBBAA` (`fmt.safe_color`, `safeColor`), and the server's
+  Content-Security-Policy allows no inline script. Verified 2026-12-06 with
+  projects carrying markup in a setting value, custom G-code (the slicer's
+  error text and a feature name) and a filament color.
 - A change that has no effect gets a diagnosis (ignored per object vs no effect
   at all), never silence.
 
@@ -33,19 +41,20 @@ multi-filament project) point at copies; otherwise they skip.
 | `slicer_optimizer/slicing.py` | CLI runner and cache (`paths.cache_dir()`), one slice at a time per machine; was `bambu.py` before 2.0 |
 | `slicer_optimizer/rebase.py` | Snapmaker projects sliced as the app opens them: `--uptodate` with flattened system presets |
 | `slicer_optimizer/snapmaker_option_kinds.json` | Which settings a Snapmaker process / filament / printer preset holds (from its source; `tools/extract_option_kinds.py`) |
+| `slicer_optimizer/stores.py` | The app's JSON files: an unreadable one is moved aside as `<name>.bad-<date>` and the app starts with an empty one; writes replace the file in one step |
 | `slicer_optimizer/rules.py` | Project rules from `<project>.rules.json` or `slicer-rules.json` next to the project |
 | `slicer_optimizer/trial.py` | Try changes on a plate, diagnose no-effect changes, save variants with provenance |
-| `slicer_optimizer/gcode.py` | G-code parser and a port of Bambu Studio's time estimator (GCodeProcessor.cpp, tag v02.08.04.57) |
-| `slicer_optimizer/layers.py` | Per-layer summaries and binary toolpaths for the browser, cached next to each slice; each segment carries its tool (VERSION 13), and `analysis["filaments"]` says where each filament's plastic goes (part / prime tower / supports / start G-code priming), per layer as `visits` in print order |
+| `slicer_optimizer/gcode.py` | G-code parser and a port of Bambu Studio's time estimator (GCodeProcessor.cpp, tags v02.08.04.57 and v02.09.02.62) |
+| `slicer_optimizer/layers.py` | Per-layer summaries and binary toolpaths for the browser, cached next to each slice; each segment carries its tool (VERSION 14), and `analysis["filaments"]` says where each filament's plastic goes (part / prime tower / supports / other lines such as priming, skirt and brim / the purge between colors, `flush_g`), per layer as `visits` in print order; the JSON is written last and in one step, a damaged pair is rebuilt, and a build removes the folder's older `analysis-v*` / `layers-v*` files |
 | `slicer_optimizer/server.py` | Local web app (stdlib http.server): `Hub` (known and open projects, one shared `Worker`), `App` (one project file, its runs), routes |
 | `slicer_optimizer/launcher.py` | `slicer-opt open`: find or start the app in the background, open files in it, show them in the browser |
 | `macos/` | `make-app.sh` builds the "Slicer Optimizer" launcher app (AppleScript applet, 3mf Open With, icon from `render_icon.py`) |
-| `slicer_optimizer/web/` | Frontend: vanilla ES modules (app, layer view, charts, designer, section, 3D, prints, multicolor = the Colors tab), no build step |
+| `slicer_optimizer/web/` | Frontend: vanilla ES modules (app, layer view, charts, designer, section, 3D, prints, multicolor = the Colors tab; `shared.js` holds escaping, `safeColor`, formats and the keyboard helpers every tab uses), no build step; `tests/test_web.py` runs `tests/web/*.mjs` with node when it is installed |
 | `slicer_optimizer/catalog.json` | Goals and the settings the designer can search, with values and plain-language notes |
 | `slicer_optimizer/metrics.py` | Goal metrics per run (time, weight, cost, stiffness proxy, time at the flow cap) |
 | `slicer_optimizer/overview.py` | What a file is tuned for: its differences from the printer's default process (print-wide, objects, parts, filaments), the default rebuilt as a "reference" run, one-setting "revert" runs, the verdict |
 | `slicer_optimizer/paint.py` | Reads painted triangles (`paint_color`, the slicer's TriangleSelector encoding) from the 3MF without slicing: area per filament on sides / tops / bottoms, layers per color, predicted tool changes, base candidates; cached per file |
-| `slicer_optimizer/multicolor.py` | Server side of the Colors tab: paint read in a background thread (`GET paint`); `ColorPlans` (`colorplans.json`): candidates per color knob, each sliced alone, then the best tested values together ("proven") and the best whatever the tests say ("any"); a done plan re-chooses when test records change (`records_sig`); routes `colors`, `calibration`, `testplate` |
+| `slicer_optimizer/multicolor.py` | Server side of the Colors tab: paint read in a background thread (`GET paint`); `ColorPlans` (`colorplans.json`): candidates per color knob, each sliced alone, then the best tested values together ("proven") and the best whatever the tests say ("any"); a plan's choice is kept with a signature of what it was made from (`choice_sig`: test records, the current settings' run, each candidate's run and numbers) and is made again when that changes; it never chooses while the paint is being read, the current settings are being sliced again, or one of its runs waits or was measured by another slicer version; routes `colors`, `calibration`, `testplate` |
 | `slicer_optimizer/calibration.py` | Test-print records (`DATA/calibration.json`, one file for every project): color depth per color over a core filament, prime volume per filament, per printer; `floor` = smallest good value with no failure at or above it |
 | `slicer_optimizer/testplate.py` | The color test plate: upright elliptical columns (one per depth, 0–3 mm, own `mmu_segmented_region_max_width`), a height zone per tested color, bands 8/2/1 mm wide, tick lines counting mm; the project's own `project_settings.config`; deterministic bytes |
 | `slicer_optimizer/quality.py` | Quality proxy from the toolpaths (steps on slopes, outer wall speed, speed over air, top surface), and its score against the current settings |
@@ -62,7 +71,7 @@ Run: `./slicer-opt <command>` (no install needed; stdlib only, Python ≥ 3.10).
 Tests: `python3 -m unittest discover -s tests -t .`; add `SLICER_OPT_SLOW=1` to
 include the panel plates (~1.5 min each). Tests slice into their own cache
 (`tests/__init__.py` sets `SLICER_OPT_CACHE` to `slicer-optimizer-tests` next to
-the app's before bambu is imported) and check baselines with
+the app's before slicing is imported) and check baselines with
 `check_time_model` (the model against the slice's result.json), never against
 one version's absolute times. `ServerApi` drops the panel baseline unless SLOW:
 on a cold cache every trial waited behind its two slices (300 s timeout).
@@ -84,7 +93,7 @@ on a cold cache every trial waited behind its two slices (300 s timeout).
 - `DATA/server.lock` (flock) keeps one server per data folder; it holds
   `{"pid", "port"}` for `slicer-opt open`.
 - The listen backlog is 128 (`_Server`). Responses are HTTP/1.0, one
-  connection each, and the project page asks for 13 files at once: with the
+  connection each, and the project page asks for 15 files at once: with the
   stdlib's backlog of 5 the kernel reset 191 of 390 requests in 30 such
   bursts, and a page that loses a module loses a tab or never starts.
 - Every request needs Host 127.0.0.1/localhost/[::1] with the app's port, and a
@@ -110,7 +119,7 @@ on a cold cache every trial waited behind its two slices (300 s timeout).
   recorded slice and analysis times). An unfinished optimization re-queues its
   own other-version candidates.
 - A `METRICS_VERSION` (or layers) bump recomputes from the run's own folder
-  (`App._own_slice` → `bambu.load_result`: result.json, meta.json, the G-code):
+  (`App._own_slice` → `slicing.load_result`: result.json, meta.json, the G-code):
   no build, no slice. Only a run whose folder is gone, or of another version,
   is sliced again.
 - `server.CODE` is a fingerprint of the package's *.py and *.json at import
@@ -126,7 +135,22 @@ on a cold cache every trial waited behind its two slices (300 s timeout).
   slices, unused ones older than `--days` (30) and work-* older than 1 h, and
   refuses while an app with other code runs (old code would list and re-slice
   the removed runs).
-- Native dialogs run `osascript` from the server. The dialog window opens at
+- Every answer carries a Content-Security-Policy whose script hash is read
+  from web/index.html's import map, plus nosniff, X-Frame-Options DENY and
+  Referrer-Policy no-referrer. A per-project route answers 503 while the
+  project's file is still being read (the page retries). DELETE on a project
+  closes and hides it: its queued runs wait until the file is opened again.
+  SIGTERM cleans up like Quit. `/api/health` also returns `package`, and
+  `slicer-opt open` restarts only an app started from its own copy.
+- runs.json, project.json, prints.json, the searches, optimizations, color
+  plans and calibration.json are read and written through `stores.py`.
+- System presets are kept per slicer for as long as `Slicer.stamp()` holds
+  (version variable, Info.plist, presets folder; looked at once a second at
+  most). `slice_bytes` holds the one-at-a-time lock from its second look in
+  the cache until the folder is in place; a cache hit only touches the
+  folder's `used` marker.
+- Native dialogs run `osascript` from the server (arguments after `--`, so a
+  file name can't be read as script). The dialog window opens at
   window layer 8, above app windows (measured with CGWindowList), but focus
   stays in the browser until it's clicked. Quitting stops a running slice
   and leaves it queued for the next start.
@@ -171,7 +195,7 @@ on a cold cache every trial waited behind its two slices (300 s timeout).
   @BBL P2S exported with 0.4 mm lines and 4 top shells instead of 0.42 and 5).
   `presets.standalone()` folds the parents in first.
 - Exporting a model with no presets at all writes Bambu's built-in defaults
-  (PrintConfig.cpp), 555 settings: `bambu.builtin_defaults()`, cached per
+  (PrintConfig.cpp), 555 settings: `slicing.builtin_defaults()`, cached per
   version. System presets don't name every setting (`top_one_wall_type`,
   `internal_solid_infill_pattern`, ...), and those take these values.
 - `different_settings_to_system` is exact: on four GUI-saved projects the
@@ -218,6 +242,16 @@ on a cold cache every trial waited behind its two slices (300 s timeout).
 - Every run of its command line starts a session with Snapmaker's crash reporter (Sentry,
   tagged with a machine id), as the app does; log reports are gated by the app's privacy
   consent.
+- A preset that isn't installed leaves that kind of setting as the file has it,
+  and the slice says so (`SliceResult.rebase_missing`, shown on the run). The command
+  line takes the filament presets all together or not at all (`uptodate_filaments size 3
+  not equal to filament_count 4`); verified 2026-12-06 on a column plate: one unknown
+  filament of four gave 5044 s / 23.08 g against 4855 s / 22.50 g.
+- `Project.used(key)` is the value sliced (`rebase.Rebased`): of the 590 settings in that
+  plate's G-code settings block, 83 differ from the file and 2 from `used()`
+  (`extruder_colour`, `print_settings_id`). Current values shown or compared come from it.
+- A slicer ended by a signal the app didn't send reads "crashed while slicing", not
+  "was stopped".
 - Its bundle also has a `BBL` vendor folder: a project is Snapmaker's only when Bambu
   Studio lacks the printer and Snapmaker's own `Snapmaker` folder has it.
 
@@ -237,6 +271,21 @@ on a cold cache every trial waited behind its two slices (300 s timeout).
   and joins a combination only with that depth chosen and only if it saves
   more than that depth alone. The owl's white core (321.57 g at 2 mm) loses to
   brown (307.00 g).
+- A color depth is proven per color over the core it is painted on (`paint` result
+  `by_object`, `context()["pairs"]`); a plate of objects with different cores needs
+  each pair. A prime volume needs every filament the plate prints with, cores included.
+- The core filament and its depth are a pair that goes by the core's own proof (the
+  other colors over the new core at that depth). Interlocking joins only if it saves
+  more than its depth alone. When the file already limits the depth, that depth is the
+  probe depth and "the depth alone" is the current settings.
+- The test plate's prime volume is a recorded change (`Project.build`): without the
+  entry in `different_settings_to_system` Snapmaker Orca slices the preset's value
+  (22.50 g, tower 8.80 g at "20", the same as at 45; recorded: 18.65 g, tower 4.95 g).
+  Values below the filaments' minimal purge are refused, for the plate and for records.
+  The plate is never saved over the project it was made from.
+- Stopping or deleting a search, optimization or plan cancels a waiting slice only
+  when nothing else still running waits for it (`designer.needed_elsewhere`).
+- For Bambu Studio projects the tab sits after "Where the time goes".
 - Estimates use `analysis["build_s"]` (G-code reading time kept with the
   analysis since 2026-12-04); an analysis loaded from an older cache reports
   only its load time, so the per-slice estimate is low for it.
@@ -270,13 +319,15 @@ the G1 extrusion. With 02.08.02.61 (2026-10-23) plate 1's Top surface reads
 0.264 s (0.032 %) under Bambu's on two fresh slices (total within 0.003 %), just
 over the tests' 0.03 % per feature: not explained yet (the v7 plates match).
 
-Bambu adds block times up in single-precision floats (the total and each
-role). Block times below a float's resolution are partly lost: 6 s of a 3.5 h
-plate of short arcs, 26 s of the v7 panel's outer walls. `Analysis.bambu_total_s`
-and `time_by_feature(bambu=True)` repeat that rounding and match result.json to
-0.004 % (total) and 0.03 % (per feature); the exact sums (`total_s`,
-`time_by_feature()`) are what the views use. The panel's earlier "0.36 %" gap
-was this rounding, not slicer noise.
+Bambu adds each block's time up as a single-precision float. Up to 02.08 the
+total was a single-precision sum too (`TimeMachine::time`, a float), which lost
+short blocks next to a large total: 6 s of a 3.5 h plate of short arcs. From
+02.09 on the total is a double; the sums per feature and per move type are still
+floats (26 s of the v7 panel's outer walls). `Analysis.bambu_total_s` follows the
+version in the G-code header and matches result.json to 0.004 %
+(`time_by_feature(bambu=True)` to 0.03 %); on 02.09.02.62 the v7 lid reads −0.001 s
+and the rails +0.000 s against the slicer. The exact sums (`total_s`,
+`time_by_feature()`) are what the views use.
 
 Projects not saved by the Bambu Studio window exist: the ge-circle file
 (generated, dated 2024-01-01) has no plate thumbnails and writes
@@ -286,7 +337,9 @@ an override written there slices the same as the print-wide value.
 
 ## Quality proxy notes (verified 2026-10-13)
 
-- `quality.measure()` runs inside `layers.build()`, so it's in every analysis
+- `quality.measure()` runs inside `layers.build()` for Bambu Studio G-code
+  (Snapmaker Orca plates are stored with `quality: None`: no view reads it there,
+  and it was 30 of the owl's 70 s per analysis), so it's in every Bambu analysis
   and run's metrics (`metrics["quality"]`). The goal value is relative: the
   server scores each run against its plate's current-settings run when it's
   read (`App.goals_of`, `quality.score`), so it is never stored in `goals`.
@@ -347,10 +400,17 @@ an override written there slices the same as the print-wide value.
   (layers 1-4 read 0.94-0.98). The fine bars over them are Outer wall and
   Overhang wall lines over air and read 1.39-1.41, like a thick bridge layer.
 
+- Only the part's own plastic and footprint count (`part_mm3`, `part_bbox`):
+  supports, prime tower, skirt, brim and priming lines are left out. Plates with
+  none of those read as before (lid 95.21 %, rails 55.05 %, ge-circle 32.13 /
+  83.87 %); the column plate went from 87.01 to 62.39 % and the owl from 85.92
+  to 49.16 %.
+
 ## Per-variant values
 
 Process speeds are lists with one entry per extruder variant (P2S:
 `print_extruder_variant` = Standard, High Flow, E3D High Flow); the active one
 is "<extruder_type> <nozzle_volume_type>" (index 0 here). Filament lists have
-slots × variants entries. `Project.active()` and `Project.filament_value()`
-resolve them; compare values through them, never through the raw list.
+slots × variants entries. `Project.active(value, key)` and `Project.filament_value()`
+resolve them (give the key: a filament list with one entry per slot is otherwise
+read as per-variant when both counts match); compare values through them, never through the raw list.

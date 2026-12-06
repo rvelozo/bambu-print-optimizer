@@ -288,6 +288,15 @@ on a cold cache every trial waited behind its two slices (300 s timeout).
 - Stopping or deleting a search, optimization or plan cancels a waiting slice only
   when nothing else still running waits for it (`designer.needed_elsewhere`).
 - For Bambu Studio projects the tab sits after "Where the time goes".
+- Tool changes come from the toolpaths (`analysis["filaments"]["tool_changes"]`): Snapmaker
+  Orca writes `; total filament change` only with a prime tower, and a towerless 4-head plate
+  read 0 instead of 688 (verified 2026-12-06). The count equals the slicer's where it writes one.
+- Manual filament changes (M600 / PAUSE) are noted by the parser (`analysis["pauses"]`: layer,
+  height, head) and each filament's plastic after the first one is `after_pause_g`: a head can
+  get another spool there. The note typed in the slicer's layer ruler comes from
+  `Metadata/custom_gcode_per_layer.xml` (`Project.pause_notes`). Grams, colors and test records
+  still go by the project's filament list.
+- Every measured value can be compared and saved, not only the recommended one.
 - Estimates use `analysis["build_s"]` (G-code reading time kept with the
   analysis since 2026-12-04); an analysis loaded from an older cache reports
   only its load time, so the per-slice estimate is low for it.

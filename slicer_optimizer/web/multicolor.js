@@ -1,16 +1,16 @@
 // The Colors tab, for plates printed in several filaments: where each filament's plastic goes,
 // what can be changed to spend less of it (measured by real slices), and a recommendation
 // limited to what test prints on this printer have shown to look right.
-import { fmtTime, fmtDelta } from "./charts.js";
-import { escapeHtml as esc } from "./opener.js";
+import { baselineOf, compareWithCurrent, delta, escapeHtml as esc, fmtGrams as g2, fmtTime, keepFocus, latest, pollEvery, rebaseNote, roving, safeColor, seg, setRoving, signed, term as explained, withButton } from "./shared.js";
 
 const DEPTH = "mmu_segmented_region_max_width", CORE = "@base_filament", PRIME = "prime_volume";
 const INTERLOCK = "mmu_segmented_region_interlocking_depth", WALLS = "wipe_tower_wall_type", TOWER = "enable_prime_tower";
 const ORDER = [DEPTH, CORE, PRIME, WALLS, TOWER, INTERLOCK];
 const LIGHT_PLATE = "#8f949b";  // lines in their filament's color: black filament needs a light plate
 
-const ui = { plate: null, data: null, cal: null, include: new Set(), sigs: {}, an: null, msg: "", busy: false, tipId: 0 };
+const ui = { plate: null, data: null, cal: null, include: new Set(), sigs: {}, an: null, msg: "", error: "", busy: false, moreOpen: false };
 const $ = (id) => document.getElementById(id);
+const requests = latest();  // only the newest refresh draws: never another plate's numbers under this plate
 
 // ---- words, with an explanation on hover and on keyboard focus ------------------------------
 
@@ -24,57 +24,60 @@ const WORDS = {
   "slice": "One run of the slicer on the file. Every number on this page comes from one; nothing is estimated from formulas.",
 };
 
-function term(word, shown = word) {
-  const id = `mc-tip-${++ui.tipId}`;
-  return `<span class="term" tabindex="0" aria-describedby="${id}">${esc(shown)}<span class="term-tip" role="tooltip" id="${id}">${esc(WORDS[word])}</span></span>`;
-}
+const term = (word, shown = word) => explained(shown, WORDS[word]);
 
 // ---- small formatting helpers -----------------------------------------------------------
 
-const g2 = (v) => (v == null ? "–" : `${v.toFixed(2)} g`);
-const signed = (v, unit, digits = 2) => `${v < 0 ? "−" : "+"}${Math.abs(v).toFixed(digits)}${unit}`;
 const pct = (part, whole) => (whole ? `${Math.round((100 * part) / whole)}%` : "–");
 
+// A difference from the current settings: "same" below what is shown, muted when it is inside
+// the slicer's repeat noise, else good (less) or bad (more).
 function deltaHtml(d, kind, small) {
   if (d == null) return "";
-  const shown = kind === "time" ? 0.5 : kind === "count" ? 0.5 : 0.005;
-  if (Math.abs(d) < shown) return `<span class="muted">same</span>`;
-  const text = kind === "time" ? fmtDelta(d) : kind === "count" ? signed(d, "", 0) : signed(d, " g");
-  if (small) return `<span class="muted" title="Smaller than the slicer's repeat noise: no change">${text}</span>`;
-  return `<span class="${d < 0 ? "good" : "bad"}">${text}</span>`;
+  const dd = delta(kind === "g" ? "grams" : kind, d);
+  if (dd.same) return `<span class="muted">same</span>`;
+  if (small) return `<span class="muted">${dd.text} (within the slicer's repeat noise)</span>`;
+  return `<span class="${dd.cls}">${dd.text}</span>`;
 }
 
 function filaments(app) {
   return app.state.project.filaments || [];
 }
 
+// A filament's color as a small square. The color is checked (safeColor), so a file can't add
+// style declarations of its own here.
 function swatch(colour) {
-  return `<span class="mc-sw" style="background:${esc(colour || "#ccc")}"></span>`;
+  return `<span class="mc-sw" style="background:${safeColor(colour)}"></span>`;
 }
 
 function filamentLabel(app, slot, short = false) {
   const f = filaments(app).find((x) => x.slot === +slot) || {};
-  return `${swatch(f.colour)}${short ? "" : "Filament "}${slot}${!short && f.name ? ` <span class="muted">${esc(f.name)}</span>` : ""}`;
+  return `${swatch(f.colour)}${short ? "" : "Filament "}${esc(slot)}${!short && f.name ? ` <span class="muted">${esc(f.name)}</span>` : ""}`;
 }
 
+// A setting's value as the page words it (markup). Values come from the project file, so every
+// branch escapes what it shows.
 function valueLabel(app, key, v) {
-  if (key === DEPTH) return v === "0" ? "no limit" : `${v} mm`;
-  if (key === PRIME) return `${v} mm³`;
+  if (key === DEPTH) return String(v) === "0" ? "no limit" : `${esc(v)} mm`;
+  if (key === PRIME) return `${esc(v)} mm³`;
   if (key === CORE) return filamentLabel(app, v, true);
   if (key === WALLS) return v === "rectangle" ? "plain rectangle" : esc(v);
-  if (key === TOWER) return v === "0" ? "no tower" : "tower";
-  if (key === INTERLOCK) return `${v} mm`;
+  if (key === TOWER) return String(v) === "0" ? "no tower" : "tower";
+  if (key === INTERLOCK) return `${esc(v)} mm`;
   return esc(v);
 }
 
-const baseline = (app) => app.state.runs.find((r) => r.plate === app.state.plate && r.kind === "baseline");
+const baseline = (app) => baselineOf(app);
 const usable = (r) => r && r.status === "done" && r.metrics;
 
 // ---- layout -------------------------------------------------------------------------------
 
 function start(app) {
   if (filaments(app).length < 2) return;  // one filament: nothing to color
-  const section = app.registerTab("colors", "Colors", () => render(app), { first: true });
+  // Bambu Studio projects open on the Overview and have Colors after "Where the time goes";
+  // the others (Snapmaker Orca) open on Colors, so there it comes first.
+  const opensHere = !document.querySelector('.tabs [data-tab="overview"]');
+  const section = app.registerTab("colors", "Colors", () => render(app), opensHere ? { first: true } : { after: "features" });
   section.innerHTML = `
     <div class="mc">
       <div id="mc-state" role="status"></div>
@@ -95,11 +98,10 @@ function start(app) {
       <details class="mc-words"><summary>Words used here</summary><dl id="mc-words"></dl></details>
     </div>`;
   $("mc-words").innerHTML = Object.entries(WORDS).map(([w, t]) => `<dt>${esc(w[0].toUpperCase() + w.slice(1))}</dt><dd>${esc(t)}</dd>`).join("");
-  // Bambu Studio projects open on the Overview; the others (Snapmaker Orca) on Colors
-  if (!document.querySelector('.tabs [data-tab="overview"]')) app.switchTab("colors");
-  setInterval(() => { if (app.state.tab === "colors" && !document.hidden) refresh(app); }, 2000);
-  // Escape closes an explanation opened by keyboard focus
-  section.addEventListener("keydown", (e) => { if (e.key === "Escape" && e.target.classList.contains("term")) e.target.blur(); });
+  if (opensHere) app.switchTab("colors");
+  pollEvery(2000, () => app.state.tab === "colors" && !document.hidden, () => refresh(app));
+  // "What was tested" is a radio group: one tab stop, the arrow keys move and choose
+  roving($("mc-record"), "[role=radio]", { vertical: true, onMove: (b) => b.click() });
 }
 
 async function render(app) {
@@ -110,6 +112,8 @@ async function render(app) {
     ui.sigs = {};
     ui.an = null;
     ui.msg = "";
+    ui.error = "";
+    ui.moreOpen = false;
     ui.formSig = null;
     ui.formDirty = false;
     $("mc-make").innerHTML = "";
@@ -118,20 +122,30 @@ async function render(app) {
   await refresh(app);
 }
 
+// Asks the app for the plate's colors, its test records and its baseline's analysis, then draws.
+// Only the newest refresh draws, and only for the plate that is still showing: an answer (or an
+// analysis) that arrives after the plate changed is dropped, not drawn over the new plate.
 async function refresh(app) {
+  const token = requests.next();
   const plate = app.state.plate;
+  const fresh = () => requests.current(token) && plate === app.state.plate;
+  let data, cal;
   try {
     const q = new URLSearchParams({ plate, include: [...ui.include].join(",") });
-    const [data, cal] = await Promise.all([app.api(`colors?${q}`), app.api(`calibration?plate=${plate}`)]);
-    if (plate !== app.state.plate) return;  // the plate changed while loading
-    ui.data = data;
-    ui.cal = cal;
+    [data, cal] = await Promise.all([app.api(`colors?${q}`), app.api(`calibration?plate=${seg(plate)}`)]);
   } catch (e) {
-    $("mc-state").innerHTML = `<p class="error">${esc(e.message)}</p>`;
+    if (fresh()) { ui.error = e.message; drawState(app); }
     return;
   }
+  if (!fresh()) return;
+  ui.error = "";
+  ui.data = data;
+  ui.cal = cal;
   const base = baseline(app);
-  ui.an = usable(base) ? await app.analysisOf(base) : null;
+  let an = null;
+  try { an = usable(base) ? await app.analysisOf(base) : null; } catch (e) { /* the page says so above the tabs */ }
+  if (!fresh()) return;
+  ui.an = an;
   draw(app);
 }
 
@@ -139,36 +153,38 @@ async function refresh(app) {
 function once(region, sig, fn) {
   if (ui.sigs[region] === sig) return false;
   ui.sigs[region] = sig;
-  const active = document.activeElement;
-  let again = null;
-  if (active && active !== document.body && active.closest(".mc")) {
-    const attrs = [...active.attributes].filter((a) => a.name === "id" || a.name.startsWith("data-"));
-    again = attrs.length ? active.tagName.toLowerCase() + attrs.map((a) => `[${a.name}="${CSS.escape(a.value)}"]`).join("") : null;
-  }
-  fn();
-  if (again && !document.activeElement?.closest(".mc")) {
-    const el = document.querySelector(`.mc ${again}`);
-    if (el) el.focus({ preventScroll: true });
-  }
+  keepFocus(document.querySelector(".mc"), fn);
   return true;
 }
 
-function draw(app) {
-  const d = ui.data;
+// The line at the top of the tab: what it is waiting for, or what went wrong. A request that
+// failed is part of it, so the next good answer takes the message away again.
+// Returns whether the plate prints with one filament (then the rest of the tab is hidden).
+function drawState(app) {
+  const d = ui.data || {};
   const base = baseline(app);
   const paint = d.paint || {};
   const pr = paint.result;
   const painted = pr ? pr.by_filament.length : 0;
   const used = ui.an && ui.an.filaments ? ui.an.filaments.by_filament.filter((f) => f.grams > 0.005).length : 0;
   let state = "";
-  if (paint.status === "reading") state = `<p class="muted">Reading the model's paint…</p>`;
-  else if (paint.status === "error") state = `<p class="error">${esc(paint.error)}</p>`;
-  if (!base) state += `<p class="muted">This plate is empty in the project: nothing to color.</p>`;
-  else if (base.status === "error") state += `<p class="error">Plate ${base.plate} couldn't be sliced: ${esc(base.error || "")}</p>`;
-  else if (!usable(base)) state += `<p class="muted">Slicing the plate with its current settings. Where the plastic goes appears when it's done.</p>`;
-  const single = pr && painted < 2 && ui.an && used < 2;
+  if (ui.error) state = `<p class="error">The app didn't answer (${esc(ui.error)}). What's below may be out of date; it is asked again by itself.</p>`;
+  if (paint.status === "reading") state += `<p class="muted">Reading the model's paint…</p>`;
+  else if (paint.status === "error") state += `<p class="error">${esc(paint.error)}</p>`;
+  if (ui.data) {
+    if (!base) state += `<p class="muted">This plate is empty in the project: nothing to color.</p>`;
+    else if (base.status === "error") state += `<p class="error">Plate ${esc(base.plate)} couldn't be sliced: ${esc(base.error || "the slicer gave no reason")}</p>`;
+    else if (!usable(base)) state += `<p class="muted">Slicing the plate with its current settings. Where the plastic goes appears when it's done.</p>`;
+  }
+  const single = !!(pr && painted < 2 && ui.an && used < 2);
   if (single) state = `<p>This plate prints with one filament, so there's nothing to change here. The Colors tab is for plates painted in several filaments.</p>`;
   once("state", state, () => { $("mc-state").innerHTML = state; });
+  return single;
+}
+
+function draw(app) {
+  const base = baseline(app);
+  const single = drawState(app);
   for (const id of ["mc-plastic", "mc-adjust", "mc-measure", "mc-tests"]) $(id).hidden = !!single;
   if (single) return;
   drawPlastic(app, base);
@@ -179,45 +195,78 @@ function draw(app) {
 
 // ---- 1. where the plastic goes --------------------------------------------------------------
 
+// How the counted grams compare with the slicer's own figure for each filament: said only as
+// far as it was checked. Within 0.02 g counts as the same.
+function slicerCheck(byFilament) {
+  const used = byFilament.filter((x) => x.grams > 0.005);
+  const off = used.filter((x) => x.slicer_g != null && Math.abs(x.grams - x.slicer_g) > 0.02);
+  const unknown = used.filter((x) => x.slicer_g == null);
+  if (off.length) {
+    return `They differ from the slicer's own figures: ${off.map((x) => `filament ${esc(x.slot)} by ${signed(x.grams - x.slicer_g, " g")}`).join(", ")}.`;
+  }
+  if (unknown.length) {
+    return unknown.length === used.length ? "The slicer gave no figure per filament to check them against."
+      : `The slicer gave no figure to check filament ${unknown.map((x) => esc(x.slot)).join(", ")} against; the others match its own.`;
+  }
+  return "Each filament's total matches the slicer's own figure.";
+}
+
 function drawPlastic(app, base) {
   const an = ui.an, pr = ui.data.paint && ui.data.paint.result;
-  const sig = JSON.stringify([base && base.id, base && base.status, !!an, pr && pr.version]);
+  const sig = JSON.stringify([base && base.id, base && base.status, base && app.runKey(base), !!an, pr && pr.version]);
   once("plastic", sig, () => {
     const box = $("mc-plastic");
-    if (!an || !an.filaments) { box.innerHTML = `<h2 id="mc-plastic-h">Where the plastic goes</h2><p class="muted">Waiting for the plate's current settings to be sliced.</p>`; return; }
+    if (!an || !an.filaments) {
+      // nothing counted to show: say why, not that it is on its way when it isn't
+      const why = !base ? "This plate is empty: there is no plastic to count."
+        : base.status === "error" ? "Nothing to show: the plate couldn't be sliced with its current settings."
+        : "Waiting for the plate's current settings to be sliced.";
+      box.innerHTML = `<h2 id="mc-plastic-h">Where the plastic goes</h2><p class="muted">${why}</p>`;
+      return;
+    }
     const m = base.metrics, f = an.filaments;
     const share = Object.fromEntries(((pr && pr.by_filament) || []).map((x) => [x.slot, x.share]));
     const coreSlot = ui.data.context && ui.data.context.base;
     const max = Math.max(...f.by_filament.map((x) => x.grams), 0.001);
+    const purged = f.by_filament.some((x) => (x.flush_g || 0) > 0.005) || (f.flush_g || 0) > 0.005;
     const rows = f.by_filament.filter((x) => x.grams > 0.005 || share[x.slot]).map((x) => {
-      const w = (g) => `${(100 * g) / max}%`;
-      const label = `In the part ${g2(x.part_g)}, on the prime tower ${g2(x.tower_g)}` + (x.support_g > 0.005 ? `, supports ${g2(x.support_g)}` : "");
+      const w = (g) => `${(100 * (g || 0)) / max}%`;
+      const flush = x.flush_g || 0;
+      const label = `In the part ${g2(x.part_g)}, on the prime tower ${g2(x.tower_g)}` + (flush > 0.005 ? `, purged between colors ${g2(flush)}` : "") +
+        (x.support_g > 0.005 ? `, supports ${g2(x.support_g)}` : "");
+      const colour = safeColor(x.colour);
       return `<tr>
-        <td class="mc-fname">${filamentLabel(app, x.slot)}${x.slot === coreSlot ? ` <span class="tag" title="The objects on this plate are made of this filament">core</span>` : ""}</td>
-        <td class="mc-barcell"><div class="mc-bar" role="img" aria-label="${esc(label)}" title="${esc(label)}">
-          <span class="mc-seg part" style="width:${w(x.part_g)};--c:${esc(x.colour || "#ccc")}"></span>
-          <span class="mc-seg tower" style="width:${w(x.tower_g)};--c:${esc(x.colour || "#ccc")}"></span>
-          <span class="mc-seg support" style="width:${w(x.support_g + (x.other_g || 0))};--c:${esc(x.colour || "#ccc")}"></span></div>
-          <div class="mc-barnums">${g2(x.part_g)} in the part · ${g2(x.tower_g)} on the tower${x.support_g > 0.005 ? ` · ${g2(x.support_g)} supports` : ""}</div></td>
+        <td class="mc-fname">${filamentLabel(app, x.slot)}${x.slot === coreSlot ? ` <span class="tag">${explained("core", "The objects on this plate are made of this filament.")}</span>` : ""}</td>
+        <td class="mc-barcell"><div class="mc-bar" role="img" aria-label="${esc(label)}">
+          <span class="mc-seg part" style="width:${w(x.part_g)};--c:${colour}"></span>
+          <span class="mc-seg tower" style="width:${w(x.tower_g)};--c:${colour}"></span>
+          ${flush > 0.005 ? `<span class="mc-seg flush" style="width:${w(flush)};--c:${colour}"></span>` : ""}
+          <span class="mc-seg support" style="width:${w((x.support_g || 0) + (x.other_g || 0))};--c:${colour}"></span></div>
+          <div class="mc-barnums">${g2(x.part_g)} in the part · ${g2(x.tower_g)} on the tower${flush > 0.005 ? ` · ${g2(flush)} purged` : ""}${x.support_g > 0.005 ? ` · ${g2(x.support_g)} supports` : ""}</div></td>
         <td><strong>${g2(x.grams)}</strong></td>
         <td>${share[x.slot] != null ? `${Math.round(100 * share[x.slot])}%` : "–"}</td>
-        <td title="Layers ${x.first_layer}–${x.last_layer}">${x.layers}</td></tr>`;
+        <td>${esc(x.layers)}${x.first_layer != null ? ` <span class="muted small">(${esc(x.first_layer)}–${esc(x.last_layer)})</span>` : ""}</td></tr>`;
     }).join("");
     const tower = f.tower_g || 0;
+    const note = rebaseNote(base);
     box.innerHTML = `<h2 id="mc-plastic-h">Where the plastic goes</h2>
       <div class="opt-stats">
-        ${stat(`${cap("tool change")}s`, (m.tool_changes ?? f.tool_changes).toLocaleString())}
+        ${stat(`${cap("tool change")}s`, (m.tool_changes ?? f.tool_changes ?? 0).toLocaleString())}
         ${stat("In the part", `${g2(f.part_g)} <span class="muted small">${pct(f.part_g, m.grams)}</span>`)}
         ${stat("On the prime tower", `${g2(tower)} <span class="muted small">${pct(tower, m.grams)}</span>`)}
+        ${(f.flush_g || 0) > 0.005 ? stat("Purged between colors", `${g2(f.flush_g)} <span class="muted small">${pct(f.flush_g, m.grams)}</span>`) : ""}
         ${f.support_g > 0.005 ? stat("Supports", `${g2(f.support_g)} <span class="muted small">${pct(f.support_g, m.grams)}</span>`) : ""}
       </div>
+      ${note ? `<p class="muted small">${esc(note)}</p>` : ""}
       <p class="mc-lead">Each ${term("tool change")} first pushes the new filament through the ${term("prime tower")}, so the more often colors
-        alternate, the more plastic goes there instead of into the part. The surface column is each filament's share of the painted surface.</p>
+        alternate, the more plastic goes there instead of into the part.${purged ? " Plastic purged between colors is what the printer pushes out to clear the last color before the new one prints." : ""}
+        The surface column is each filament's share of the painted surface; the layers column is how many layers it prints on (first to last).</p>
       <div class="chart"><table class="table mc-fil">
-        <tr><th>Filament</th><th class="mc-barcell"><span class="mc-key part"></span>part <span class="mc-key tower"></span>prime tower <span class="mc-key support"></span>supports</th>
-          <th>Total</th><th title="Share of the model's painted surface">Surface</th><th title="Layers the filament prints on">Layers</th></tr>
+        <tr><th>Filament</th><th class="mc-barcell"><span class="mc-key part"></span>part <span class="mc-key tower"></span>prime tower${
+          purged ? ` <span class="mc-key flush"></span>purged` : ""} <span class="mc-key support"></span>supports</th>
+          <th>Total</th><th>Surface</th><th>Layers</th></tr>
         ${rows}</table></div>
-      <p class="muted small">Grams counted from the toolpaths (volume × the filament's density); their totals match the slicer's own per-filament figures.</p>`;
+      <p class="muted small">Grams counted from the toolpaths (volume × the filament's density)${purged ? "; the plastic purged between colors is counted apart" : ""}. ${slicerCheck(f.by_filament)}</p>`;
   });
 }
 
@@ -253,9 +302,11 @@ function drawAdjust(app, base) {
       <p class="mc-lead">Each adjustment below is measured by slicing this plate with it, on its own. Values marked "needs a test print"
         are measured and shown, but kept out of the recommendation until a test print shows they look right.</p>
       <div class="mc-cards">${main.map((k) => card(app, k, base)).join("")}</div>
-      <details class="mc-more" ${extra.some((k) => ui.include.has(k)) ? "open" : ""}>
+      <details class="mc-more" id="mc-more" ${ui.moreOpen || extra.some((k) => ui.include.has(k)) ? "open" : ""}>
         <summary>More adjustments, measured only if you ask (${extra.length})</summary>
         <div class="mc-cards">${extra.map((k) => card(app, k, base)).join("")}</div></details>`;
+    // opened by hand, it stays open when a finished slice redraws this part
+    $("mc-more").ontoggle = () => { ui.moreOpen = $("mc-more").open; };
     for (const cb of box.querySelectorAll("input[data-include]")) cb.onchange = () => {
       cb.checked ? ui.include.add(cb.dataset.include) : ui.include.delete(cb.dataset.include);
       ui.sigs = {};
@@ -278,7 +329,7 @@ function card(app, key, base) {
   else body = `<p class="small">${tries(app, key)}</p>`;
   const valueSkips = skipped.filter((s) => s.value != null);
   if (valueSkips.length) body += `<p class="muted small">${valueSkips.map((s) => `${valueLabel(app, key, s.value)} left out: ${esc(s.why)}.`).join(" ")}</p>`;
-  const include = k.off_by_default ? `<label class="check mc-include"><input type="checkbox" data-include="${key}" ${ui.include.has(key) ? "checked" : ""}> Measure it too
+  const include = k.off_by_default ? `<label class="check mc-include"><input type="checkbox" data-include="${esc(key)}" ${ui.include.has(key) ? "checked" : ""}> Measure it too
     <span class="muted small">${esc(k.off_by_default)}</span></label>` : "";
   return `<article class="mc-card" id="mc-card-${key.replace(/[^\w]/g, "")}">
     <figure class="mc-pic" aria-hidden="true">${picture(app, key, effects, base)}</figure>
@@ -318,8 +369,9 @@ function tries(app, key) {
 }
 
 function testState(e) {
-  if (e.proven) return `<span class="mc-ok" title="A test print on this printer showed this value looks right">✓ tested</span>`;
-  return `<span class="mc-need" title="${esc(e.why || "")}">needs a test print</span>`;
+  // the reason is text in the cell: which test, at which value, is what the reader needs here
+  if (e.proven) return `<span class="mc-ok">✓ tested: looked right on this printer</span>`;
+  return `<span class="mc-need">${esc(e.why || "needs a test print")}</span>`;
 }
 
 function optionsTable(app, key, effects, base) {
@@ -336,20 +388,22 @@ function optionsTable(app, key, effects, base) {
       const st = { queued: "waiting to slice", slicing: "slicing…", analysing: "reading the G-code…", error: `failed: ${e.error || ""}`, cancelled: "stopped" }[e.status] || e.status;
       cells = `<td colspan="4" class="muted">${esc(st)}</td>`;
     }
-    const at = key === CORE ? ` <span class="muted small">at ${e.with[DEPTH]} mm</span>` : key === INTERLOCK ? ` <span class="muted small">with ${e.with[DEPTH]} mm depth</span>` : "";
+    const depth = esc((e.with || {})[DEPTH]);
+    const at = key === CORE ? ` <span class="muted small">at ${depth} mm</span>` : key === INTERLOCK ? ` <span class="muted small">with ${depth} mm depth</span>` : "";
     return `<tr class="${e.measured && !e.helps ? "muted" : ""}"><td class="mc-v">${valueLabel(app, key, e.value)}${at}</td>${cells}<td class="mc-t">${testState(e)}</td></tr>`;
   }).join("");
   const now = bm ? `<tr class="mc-nowrow"><td class="mc-v">now</td><td>${fmtTime(bm.total_s)}</td><td>${g2(bm.grams)}</td><td>${g2(bm.tower_g)}</td><td>${(bm.tool_changes ?? 0).toLocaleString()}</td><td></td></tr>` : "";
-  return `<div class="chart"><table class="table mc-opts"><tr><th>Value</th><th>Print time</th><th>Plastic</th><th>Prime tower</th><th>${cap("tool change")}s</th><th></th></tr>${now}${rows}</table></div>`;
+  return `<div class="chart"><table class="table mc-opts"><tr><th>Value</th><th>Print time</th><th>Plastic</th><th>Prime tower</th><th>${cap("tool change")}s</th><th>Test print</th></tr>${now}${rows}</table></div>`;
 }
 
 // ---- pictures ---------------------------------------------------------------------------
 
+// A slot's color, checked: what the pictures and the canvases draw with
 function colourOf(slot) {
   const f = (ui.an && ui.an.filament && ui.an.filament.filaments || []).find((x) => x.slot === slot);
-  if (f && f.colour) return f.colour;
+  if (f && f.colour) return safeColor(f.colour);
   const p = (window.slicerApp.state.project.filaments || []).find((x) => x.slot === slot);
-  return (p && p.colour) || "#bbb";
+  return safeColor(p && p.colour);
 }
 
 function picture(app, key, effects, base) {
@@ -375,14 +429,14 @@ function picture(app, key, effects, base) {
     const cands = [ctx.base, ...(ctx.base_candidates || []).filter((s) => s !== ctx.base)].filter(Boolean).slice(0, 2);
     const share = Object.fromEntries(((pr && pr.by_filament) || []).map((x) => [x.slot, x.share]));
     return cands.map((s) => `<div class="mc-pic-col">${depthSvg(surf.filter((c) => c !== colourOf(s)), colourOf(s), 2)}
-      <figcaption>core ${s}${share[s] != null ? `, ${Math.round(100 * share[s])}% of the surface` : ""}</figcaption></div>`).join("") +
+      <figcaption>core ${esc(s)}${share[s] != null ? `, ${Math.round(100 * share[s])}% of the surface` : ""}</figcaption></div>`).join("") +
       `<figcaption class="mc-cap">Paint in the core's own color merges with the core</figcaption>`;
   }
   if (key === PRIME) {
     const bm = base && base.metrics;
     const best = effects.filter((e) => e.measured).sort((a, b) => a.goals.grams - b.goals.grams)[0];
     if (bm && best) return towerBars([["now", bm.part_g, bm.tower_g], [`${best.value} mm³`, best.goals.part_g, best.goals.tower_g]], core);
-    return `${towerSvg(surf.concat([core]))}<figcaption class="mc-cap">Each ${"tool change"} primes the new filament on the tower</figcaption>`;
+    return `${towerSvg(surf.concat([core]))}<figcaption class="mc-cap">Each tool change primes the new filament on the tower</figcaption>`;
   }
   if (key === INTERLOCK) return `${interlockSvg(surf[0] || "#eee", core)}<figcaption class="mc-cap">A cut through the wall: the skin alternates between two depths</figcaption>`;
   if (key === WALLS) return `${wallsSvg(core)}<figcaption class="mc-cap">The tower from above: ribbed and plain</figcaption>`;
@@ -401,18 +455,18 @@ function depthSvg(colors, core, depth) {
   const wedges = colors.map((c, i) => {
     const a0 = (2 * Math.PI * i) / n - Math.PI / 2, a1 = (2 * Math.PI * (i + 1)) / n - Math.PI / 2;
     const p = (a) => `${(cx + rx * Math.cos(a)).toFixed(1)} ${(cy + ry * Math.sin(a)).toFixed(1)}`;
-    return `<path d="M${cx} ${cy} L${p(a0)} A${rx} ${ry} 0 ${a1 - a0 > Math.PI ? 1 : 0} 1 ${p(a1)} Z" fill="${esc(c)}"/>`;
+    return `<path d="M${cx} ${cy} L${p(a0)} A${rx} ${ry} 0 ${a1 - a0 > Math.PI ? 1 : 0} 1 ${p(a1)} Z" fill="${safeColor(c)}"/>`;
   }).join("");
-  const skin = depth ? `<ellipse cx="${cx}" cy="${cy}" rx="${rx - 12}" ry="${ry - 12}" fill="${esc(core)}"/>` : "";
-  const label = depth ? `${depth} mm skin` : "no limit";
+  const skin = depth ? `<ellipse cx="${cx}" cy="${cy}" rx="${rx - 12}" ry="${ry - 12}" fill="${safeColor(core)}"/>` : "";
+  const label = depth ? `${Number(depth)} mm skin` : "no limit";
   return `<svg class="mc-svg" viewBox="0 0 ${W} ${H + 14}" width="${W}" height="${H + 14}">${plateRect(W, H)}${wedges}${skin}
     <ellipse cx="${cx}" cy="${cy}" rx="${rx}" ry="${ry}" fill="none" stroke="currentColor" stroke-opacity=".35"/>
     <text x="${cx}" y="${H + 10}" text-anchor="middle">${label}</text></svg>`;
 }
 
 function towerSvg(colors, crossed = false) {
-  const stripes = colors.map((c, i) => `<rect x="62" y="${10 + i * 12}" width="34" height="12" fill="${esc(c)}"/>`).join("");
-  const part = `<path d="M8 76 Q14 22 34 16 Q54 22 54 76 Z" fill="${esc(colors[colors.length - 1])}" opacity=".9"/>`;
+  const stripes = colors.map((c, i) => `<rect x="62" y="${10 + i * 12}" width="34" height="12" fill="${safeColor(c)}"/>`).join("");
+  const part = `<path d="M8 76 Q14 22 34 16 Q54 22 54 76 Z" fill="${safeColor(colors[colors.length - 1])}" opacity=".9"/>`;
   const cross = crossed ? `<line x1="56" y1="6" x2="102" y2="80" stroke="var(--bad)" stroke-width="3"/>` : "";
   return `<svg class="mc-svg" viewBox="0 0 110 98" width="110" height="98">${plateRect(110, 84)}${part}${stripes}
     <rect x="62" y="10" width="34" height="${colors.length * 12}" fill="none" stroke="currentColor" stroke-opacity=".35"/>${cross}
@@ -423,7 +477,7 @@ function towerBars(rows, core) {
   const max = Math.max(...rows.map(([, p, t]) => (p || 0) + (t || 0)), 1);
   const w = (v) => `${(100 * (v || 0)) / max}%`;
   return `<div class="mc-tb">${rows.map(([label, p, t]) => `<div class="mc-tb-row"><span class="small">${esc(label)}</span>
-    <span class="mc-bar"><span class="mc-seg part" style="width:${w(p)};--c:${esc(core)}"></span><span class="mc-seg tower" style="width:${w(t)};--c:${esc(core)}"></span></span>
+    <span class="mc-bar"><span class="mc-seg part" style="width:${w(p)};--c:${safeColor(core)}"></span><span class="mc-seg tower" style="width:${w(t)};--c:${safeColor(core)}"></span></span>
     <span class="small muted">tower ${g2(t)}</span></div>`).join("")}</div>
     <figcaption class="mc-cap">Plastic in the part and on the tower, as sliced</figcaption>`;
 }
@@ -431,27 +485,35 @@ function towerBars(rows, core) {
 function interlockSvg(skin, core) {
   const rows = Array.from({ length: 6 }, (_, i) => {
     const d = i % 2 ? 18 : 34;
-    return `<rect x="10" y="${8 + i * 11}" width="${d}" height="10" fill="${esc(skin)}"/><rect x="${10 + d}" y="${8 + i * 11}" width="${80 - d}" height="10" fill="${esc(core)}"/>`;
+    return `<rect x="10" y="${8 + i * 11}" width="${d}" height="10" fill="${safeColor(skin)}"/><rect x="${10 + d}" y="${8 + i * 11}" width="${80 - d}" height="10" fill="${safeColor(core)}"/>`;
   }).join("");
   return `<svg class="mc-svg" viewBox="0 0 110 90" width="110" height="90">${plateRect(110, 76)}${rows}<text x="12" y="86">surface</text><text x="98" y="86" text-anchor="end">inside</text></svg>`;
 }
 
 function wallsSvg(core) {
-  const ribs = [0, 1, 2, 3].map((i) => `<rect x="${6 + i * 12}" y="22" width="4" height="36" fill="${esc(core)}"/>`).join("");
+  const ribs = [0, 1, 2, 3].map((i) => `<rect x="${6 + i * 12}" y="22" width="4" height="36" fill="${safeColor(core)}"/>`).join("");
   return `<svg class="mc-svg" viewBox="0 0 110 90" width="110" height="90">${plateRect(110, 70)}
-    <rect x="6" y="22" width="40" height="36" fill="none" stroke="${esc(core)}" stroke-width="3"/>${ribs}
-    <rect x="62" y="22" width="40" height="36" fill="none" stroke="${esc(core)}" stroke-width="3"/>
+    <rect x="6" y="22" width="40" height="36" fill="none" stroke="${safeColor(core)}" stroke-width="3"/>${ribs}
+    <rect x="62" y="22" width="40" height="36" fill="none" stroke="${safeColor(core)}" stroke-width="3"/>
     <text x="26" y="78" text-anchor="middle">ribbed</text><text x="82" y="78" text-anchor="middle">plain</text></svg>`;
 }
 
 // The real layer, as sliced now and with a color depth: drawn by filament color.
 async function drawThumbs(app, base) {
+  try {
+    await paintThumbs(app, base);
+  } catch (e) {
+    // the pictures stay blank; the numbers beside them don't depend on them
+  }
+}
+
+async function paintThumbs(app, base) {
   const box = document.querySelector("[data-thumbs]");
   if (!box || !ui.an) return;
   const run = app.runById(box.dataset.thumbs);
   if (!usable(run) || !usable(base)) return;
-  const ab = await app.analysisOf(run);
   const an = ui.an;
+  const ab = await app.analysisOf(run);
   // the layer printing the most filaments, nearest the middle of the model
   let best = 1, score = -1;
   const mid = an.layers.length / 2;
@@ -462,6 +524,7 @@ async function drawThumbs(app, base) {
   }
   ui.thumbLayer = best;
   const [la, lb] = await Promise.all([app.layerOf(base, best), app.layerOf(run, best)]);
+  if (!box.isConnected) return;  // this part was redrawn while the layers loaded: the new one paints its own
   const canv = box.querySelectorAll("canvas");
   const bb = partBox([[la, an], [lb, ab]]) || an.layers[best].bbox || an.bbox;
   paintLayer(canv[0], la, bb, an);
@@ -497,11 +560,11 @@ function paintLayer(canvas, d, bb, an) {
   const s = Math.min(w / ((x1 - x0) * 1.08 || 1), h / ((y1 - y0) * 1.08 || 1));
   const ox = w / 2 - ((x0 + x1) / 2) * s, oy = h / 2 + ((y0 + y1) / 2) * s;
   const colours = {};
-  for (const f of (an.filament && an.filament.filaments) || []) colours[f.slot - 1] = f.colour || "#ccc";
+  for (const f of (an.filament && an.filament.filaments) || []) colours[f.slot - 1] = safeColor(f.colour);
   g.lineCap = "round";
   for (let i = 0; i < d.nExt; i++) {
     const o = i * d.stride;
-    g.strokeStyle = colours[d.ext[o + 10]] || "#ccc";
+    g.strokeStyle = colours[d.ext[o + 10]] || safeColor(null);
     g.lineWidth = Math.max(0.6, d.ext[o + 4] * s);
     g.beginPath();
     g.moveTo(d.ext[o] * s + ox, oy - d.ext[o + 1] * s);
@@ -520,8 +583,13 @@ function drawMeasure(app, base) {
     let html = "";
     if (!plan) {
       const p = d.preview || {};
-      const plan_ = !p.ready ? esc(p.message || "") :
-        p.candidates ? `It will slice this plate ${p.candidates} times, one adjustment value at a time, then once or twice more with the best values together` +
+      // why nothing can be measured yet, in the plate's own terms: an empty plate or a failed
+      // slice isn't "still being sliced"
+      const waiting = !base ? "This plate is empty: there is nothing to measure."
+        : base.status === "error" ? "The plate couldn't be sliced with its current settings, so there is nothing to compare an adjustment with. Use Try again in the Runs list."
+        : esc(p.message || "");
+      const plan_ = !p.ready ? waiting :
+        p.candidates ? `It will slice this plate ${Number(p.candidates)} times, one adjustment value at a time, then once or twice more with the best values together` +
           (p.per_slice_s ? `: about ${fmtTime(p.per_slice_s)} per ${term("slice")}, ${fmtTime(p.estimate_s)} at most in all` : "") +
           `. Slices it has already made cost nothing, and it carries on in the background.`
           : "None of the adjustments applies to this plate.";
@@ -537,14 +605,14 @@ function drawMeasure(app, base) {
     for (const b of box.querySelectorAll("[data-act]")) b.onclick = () => {
       const a = b.dataset.act;
       if (a === "delete" && !window.confirm("Delete this measuring plan? Its slices stay in the cache, so measuring again is quick.")) return;
-      act(app, a === "delete" ? `colors/${plan.id}` : `colors/${plan.id}/${a}`, a === "delete" ? "DELETE" : "POST");
+      act(app, a === "delete" ? `colors/${seg(plan.id)}` : `colors/${seg(plan.id)}/${seg(a)}`, a === "delete" ? "DELETE" : "POST");
     };
-    for (const b of box.querySelectorAll("[data-compare]")) b.onclick = () => compare(app, b.dataset.compare);
-    for (const b of box.querySelectorAll("[data-save]")) b.onclick = async () => {
+    for (const b of box.querySelectorAll("[data-compare]")) b.onclick = () => withButton(b, () => compare(app, b.dataset.compare));
+    for (const b of box.querySelectorAll("[data-save]")) b.onclick = () => withButton(b, async () => {
       await app.poll();
       const run = app.runById(b.dataset.save);
       if (run) await app.saveRun(run);
-    };
+    });
     for (const b of box.querySelectorAll("[data-goto]")) b.onclick = () => {
       $("mc-tests").scrollIntoView({ behavior: "smooth", block: "start" });
       const first = $("mc-make").querySelector("select, input, button");
@@ -556,6 +624,7 @@ function drawMeasure(app, base) {
 async function act(app, path, method, body) {
   ui.busy = true;
   ui.msg = "";
+  if (ui.data) drawMeasure(app, baseline(app));  // the button is off while the request is out
   try {
     await app.api(path, { method, body });
   } catch (e) {
@@ -569,7 +638,7 @@ async function act(app, path, method, body) {
 }
 
 function progress(plan) {
-  const [md, mt] = plan.progress.measure, [cd, ct] = plan.progress.combine;
+  const [md, mt] = plan.progress.measure.map(Number), [cd, ct] = plan.progress.combine.map(Number);
   const order = ["baseline", "measure", "combine", "done"];
   const at = order.indexOf(plan.stage);
   const step = (label, i, done, total, detail) => {
@@ -607,7 +676,7 @@ function recommendation(app, plan, base) {
   if (alt && (!rec || alt.run_id !== rec.run_id)) {
     const needs = plan.effects.filter((e) => !e.proven && alt.changes.some((c) => c.key === e.key && String(c.value) === String(e.value)));
     const list = needs.map((e) => `${esc(ui.data.knobs[e.key].label.toLowerCase())} ${valueLabel(app, e.key, e.value)}` +
-      (e.key === CORE ? ` at ${e.with[DEPTH]} mm` : ""));
+      (e.key === CORE ? ` at ${esc((e.with || {})[DEPTH])} mm` : ""));
     html += resultCard(app, alt, bm, "Possible after test prints", false,
       list.length ? `Needs a ${term("test print")} of ${list.join(" and ")}.` : "");
   }
@@ -632,24 +701,19 @@ function resultCard(app, r, bm, title, primary, note = "") {
     <ul class="opt-changes">${changes}</ul>
     ${note ? `<p class="small">${note}</p>` : ""}
     ${done ? `<div class="d-actions">
-      <button type="button" class="${primary ? "primary" : "ghost"}" data-compare="${r.run_id}">Compare with current, layer by layer</button>
-      <button type="button" class="ghost" data-save="${r.run_id}">Save as .3mf</button></div>` : ""}
+      <button type="button" class="${primary ? "primary" : "ghost"}" data-compare="${esc(r.run_id)}">Compare with current, layer by layer</button>
+      <button type="button" class="ghost" data-save="${esc(r.run_id)}">Save as .3mf</button></div>` : ""}
     <p class="muted small">Measured by slicing. The saved file is byte for byte the one that was sliced.</p></section>`;
 }
 
-async function compare(app, runId) {
-  await app.api(`runs/${runId}/pin`, { method: "POST", body: { pinned: true } });
-  await app.poll();
-  const base = baseline(app);
-  app.state.A = base ? base.id : app.state.A;
-  app.state.B = runId;
-  app.state.colorBy = "filament";
-  if (ui.thumbLayer) app.state.layer = ui.thumbLayer;  // the layer the color depth picture shows
-  const mode = document.getElementById("color-mode");
-  if (mode) mode.value = "filament";
-  app.renderRuns();
-  app.switchTab("layers");
-  window.scrollTo(0, 0);
+// The comparison opens colored by filament, on the layer the color depth picture shows.
+function compare(app, runId) {
+  return compareWithCurrent(app, runId, () => {
+    app.state.colorBy = "filament";
+    if (ui.thumbLayer) app.state.layer = ui.thumbLayer;
+    const mode = document.getElementById("color-mode");
+    if (mode) mode.value = "filament";
+  });
 }
 
 // ---- 4. test prints ---------------------------------------------------------------------
@@ -668,30 +732,32 @@ function drawTests(app) {
     const box = $("mc-records");
     if (!cal.records.length) { box.innerHTML = `<p class="muted small">No test results recorded for ${esc(cal.printer)} yet.</p>`; return; }
     const what = (r) => (r.kind === "color_depth" ? "Color depth" : "Prime volume");
-    const result = (r) => ({ good: "looks right", shows_core: "core shows through", bad: r.kind === "prime_volume" ? "smears or gaps" : "doesn't look right" }[r.verdict] || r.verdict);
+    const result = (r) => ({ good: "looks right", shows_core: "core shows through", bad: r.kind === "prime_volume" ? "smears or gaps" : "doesn't look right" }[r.verdict] || esc(r.verdict));
     const fil = (lab, slot) => (slot ? filamentLabel(app, slot, true) : lab ? `${swatch(lab.colour)}<span class="muted">${esc(lab.name || "")}</span>` : "?");
     box.innerHTML = `<h3>Recorded on ${esc(cal.printer)}</h3><div class="chart"><table class="table mc-recs">
-      <tr><th>Date</th><th>Test</th><th>Color</th><th>Over core</th><th>Value</th><th>Result</th><th>Note</th><th></th></tr>
+      <tr><th>Date</th><th>Test</th><th>Color</th><th>Over core</th><th>Value</th><th>Result</th><th>Note</th><th><span class="visually-hidden">Delete</span></th></tr>
       ${cal.records.map((r) => `<tr><td>${esc(r.date)}</td><td>${what(r)}</td>
         <td>${fil(r.labels && r.labels.surface, r.surface_slot)}</td>
         <td>${r.kind === "color_depth" ? fil(r.labels && r.labels.base, r.base_slot) : "–"}</td>
-        <td>${r.value} ${r.kind === "color_depth" ? "mm" : "mm³"}</td>
+        <td>${esc(r.value)} ${r.kind === "color_depth" ? "mm" : "mm³"}</td>
         <td class="${r.verdict === "good" ? "good" : "bad"}">${result(r)}</td><td>${esc(r.note || "")}</td>
         <td><button type="button" class="link" data-del="${esc(r.id)}" aria-label="Delete this result">Delete</button></td></tr>`).join("")}
       </table></div>
       <p class="muted small">Colors from other projects show their filament's name: a filament counts as the same when its preset and color match.</p>`;
-    for (const b of box.querySelectorAll("[data-del]")) b.onclick = async () => {
+    for (const b of box.querySelectorAll("[data-del]")) b.onclick = () => {
       if (!window.confirm("Delete this test result? Recommendations that rely on it will be measured again without it.")) return;
-      await app.api(`calibration/${b.dataset.del}`, { method: "DELETE" });
-      ui.sigs = {};
-      refresh(app);
+      withButton(b, async () => {
+        await app.api(`calibration/${seg(b.dataset.del)}`, { method: "DELETE" });
+        ui.sigs = {};
+        await refresh(app);
+      });
     };
   });
 }
 
 function slotOptions(app, selected, exclude = []) {
   return filaments(app).filter((f) => !exclude.includes(f.slot)).map((f) =>
-    `<option value="${f.slot}" ${f.slot === selected ? "selected" : ""}>${f.slot} · ${esc(f.name || "")} ${esc(f.colour || "")}</option>`).join("");
+    `<option value="${esc(f.slot)}" ${f.slot === selected ? "selected" : ""}>${esc(f.slot)} · ${esc(f.name || "")} ${esc(f.colour || "")}</option>`).join("");
 }
 
 function buildForms(app) {
@@ -706,15 +772,15 @@ function buildForms(app) {
       <div class="mc-fields">
         <label class="field"><span>Core filament</span><select id="mc-core">${slotOptions(app, core)}</select></label>
         <fieldset class="field"><legend>Colors to test over it (one height zone each, up to 4)</legend>
-          <div class="mc-checks" id="mc-surfaces">${fils.map((f) => `<label class="check"><input type="checkbox" value="${f.slot}" aria-label="Filament ${f.slot}" ${surfaces.has(f.slot) ? "checked" : ""}>${swatch(f.colour)}${f.slot}</label>`).join("")}</div></fieldset>
+          <div class="mc-checks" id="mc-surfaces">${fils.map((f) => `<label class="check"><input type="checkbox" value="${esc(f.slot)}" aria-label="Filament ${esc(f.slot)}" ${surfaces.has(f.slot) ? "checked" : ""}>${swatch(f.colour)}${esc(f.slot)}</label>`).join("")}</div></fieldset>
         <fieldset class="field"><legend>Columns: one per color depth</legend>
-          <div class="mc-checks" id="mc-depths">${t.depths.map((d) => `<label class="check"><input type="checkbox" value="${d}" checked>${d ? `${d} mm` : "no limit"}</label>`).join("")}</div></fieldset>
+          <div class="mc-checks" id="mc-depths">${t.depths.map((d) => `<label class="check"><input type="checkbox" value="${esc(d)}" checked>${d ? `${esc(d)} mm` : "no limit"}</label>`).join("")}</div></fieldset>
         <label class="field"><span>${cap("prime volume")} for this print</span><select id="mc-prime">
           <option value="">As in the project${ui.data.context && ui.data.context.current[PRIME] ? ` (${esc(ui.data.context.current[PRIME])} mm³)` : ""}</option>
           ${["30", "20", "15", "10"].map((v) => `<option value="${v}">${v} mm³</option>`).join("")}</select></label>
       </div>
     </div>
-    <p class="muted small">Upright columns, ${t.column_mm[0]} × ${t.column_mm[1]} mm, ${t.zone_mm} mm tall per color, with bands 8, 2 and 1 mm wide.
+    <p class="muted small">Upright columns, ${esc(t.column_mm[0])} × ${esc(t.column_mm[1])} mm, ${esc(t.zone_mm)} mm tall per color, with bands 8, 2 and 1 mm wide.
       Thin lines at one end count each column's millimeters. Built from this project's printer, process and filaments.</p>
     <div class="d-actions"><button type="submit" class="primary" id="mc-make-go">Make the test plate…</button></div>
     <p id="mc-make-out" class="small" role="status"></p>`;
@@ -725,9 +791,9 @@ function buildForms(app) {
     $("mc-plate-pic").innerHTML = plateSvg(surf.map(colourOf), colourOf(c), depths);
     for (const i of $("mc-surfaces").querySelectorAll("input")) i.disabled = +i.value === c;
   };
-  make.addEventListener("change", pic);
-  make.addEventListener("input", () => { ui.formDirty = true; });
-  make.addEventListener("change", () => { ui.formDirty = true; });
+  // one handler each, replaced when the forms are built again (listeners would pile up)
+  make.onchange = () => { pic(); ui.formDirty = true; };
+  make.oninput = () => { ui.formDirty = true; };
   pic();
   make.onsubmit = async (e) => {
     e.preventDefault();
@@ -744,10 +810,18 @@ function buildForms(app) {
       let res;
       if (app.state.project.dialogs) res = await app.api("testplate", { method: "POST", body: { ...body, dialog: true } });
       else {
+        // Without a native dialog (Windows, Linux): a path typed here. An existing file is
+        // replaced only after asking, as saving a run does.
         const dir = app.state.project.save_dir.replace(/[\\/]*$/, "/");
         const dest = window.prompt("Save the test plate as", `${dir}${app.state.project.name.replace(/\.3mf$/i, "")} - color test.3mf`);
         if (!dest) return;
-        res = await app.api("testplate", { method: "POST", body: { ...body, path: dest, overwrite: true } });
+        try {
+          res = await app.api("testplate", { method: "POST", body: { ...body, path: dest } });
+        } catch (ex) {
+          if (!String(ex.message).includes("already exists")) throw ex;
+          if (!window.confirm(`${dest} already exists. Replace it?`)) return;
+          res = await app.api("testplate", { method: "POST", body: { ...body, path: dest, overwrite: true } });
+        }
       }
       if (res.cancelled) return;
       out.innerHTML = `Saved <code>${esc(res.saved)}</code>. Open it in the slicer, print it, and look at each column's bands:
@@ -765,7 +839,7 @@ function buildForms(app) {
       <button type="button" role="radio" aria-checked="true" data-kind="color_depth">${cap("color depth")}</button>
       <button type="button" role="radio" aria-checked="false" data-kind="prime_volume">${cap("prime volume")}</button></div></fieldset>
     <fieldset class="field"><legend>Color (tick every color that showed the same)</legend>
-      <div class="mc-checks" id="mc-rec-surf">${fils.map((f) => `<label class="check"><input type="checkbox" value="${f.slot}" aria-label="Filament ${f.slot}" ${surfaces.has(f.slot) ? "checked" : ""}>${swatch(f.colour)}${f.slot}</label>`).join("")}</div></fieldset>
+      <div class="mc-checks" id="mc-rec-surf">${fils.map((f) => `<label class="check"><input type="checkbox" value="${esc(f.slot)}" aria-label="Filament ${esc(f.slot)}" ${surfaces.has(f.slot) ? "checked" : ""}>${swatch(f.colour)}${esc(f.slot)}</label>`).join("")}</div></fieldset>
     <label class="field" id="mc-rec-base-l"><span>Over the core</span><select id="mc-rec-base">${slotOptions(app, core)}</select></label>
     <label class="field"><span id="mc-rec-v-l">Shallowest depth that looked right</span><select id="mc-rec-v"></select></label>
     <fieldset class="field"><legend>Result</legend><div class="mc-checks" id="mc-rec-verdict"></div></fieldset>
@@ -776,6 +850,7 @@ function buildForms(app) {
   const setKind = (k) => {
     kind = k;
     for (const b of rec.querySelectorAll("[data-kind]")) b.setAttribute("aria-checked", String(b.dataset.kind === k));
+    setRoving(rec.querySelectorAll("[data-kind]"), rec.querySelector(`[data-kind="${k}"]`));
     $("mc-rec-base-l").hidden = k !== "color_depth";
     $("mc-rec-v-l").textContent = k === "color_depth" ? "Color depth tested" : "Prime volume tested";
     $("mc-rec-v").innerHTML = (k === "color_depth" ? ["1", "2", "3"] : ["30", "20", "15", "10"])
@@ -786,8 +861,8 @@ function buildForms(app) {
       .map(([v, l], i) => `<label class="check"><input type="radio" name="mc-verdict" value="${v}" ${i === 0 ? "checked" : ""}>${l}</label>`).join("");
   };
   for (const b of rec.querySelectorAll("[data-kind]")) b.onclick = () => { setKind(b.dataset.kind); ui.formDirty = true; };
-  rec.addEventListener("input", () => { ui.formDirty = true; });
-  rec.addEventListener("change", () => { ui.formDirty = true; });
+  rec.oninput = () => { ui.formDirty = true; };
+  rec.onchange = () => { ui.formDirty = true; };
   setKind(kind);
   rec.onsubmit = async (e) => {
     e.preventDefault();
@@ -819,17 +894,17 @@ function plateSvg(colors, core, depths) {
   const W = 230, cols = depths.length || 1;
   const top = depths.map((d, i) => {
     const y = 14 + i * 26;
-    const lines = Array.from({ length: d }, (_, k) => `<rect x="${22 + k * 6}" y="${y - 9}" width="3" height="18" fill="${esc(colors[0] || "#eee")}"/>`).join("");
-    return `<ellipse cx="50" cy="${y}" rx="36" ry="10" fill="${esc(core)}"/>${lines}
-      <rect x="58" y="${y - 9}" width="12" height="18" fill="${esc(colors[0] || "#eee")}" opacity=".95"/>
-      <text x="94" y="${y + 4}">${d ? `${d} mm` : "no limit"}</text>`;
+    const lines = Array.from({ length: d }, (_, k) => `<rect x="${22 + k * 6}" y="${y - 9}" width="3" height="18" fill="${safeColor(colors[0], "#eeeeee")}"/>`).join("");
+    return `<ellipse cx="50" cy="${y}" rx="36" ry="10" fill="${safeColor(core)}"/>${lines}
+      <rect x="58" y="${y - 9}" width="12" height="18" fill="${safeColor(colors[0], "#eeeeee")}" opacity=".95"/>
+      <text x="94" y="${y + 4}">${d ? `${Number(d)} mm` : "no limit"}</text>`;
   }).join("");
   const zones = colors.slice(0, 4);
   const zh = 64 / Math.max(1, zones.length);
   const side = zones.map((c, i) => {
     const y = 78 - (i + 1) * zh;
-    return `<rect x="150" y="${y}" width="64" height="${zh}" fill="${esc(core)}"/>
-      <rect x="172" y="${y}" width="16" height="${zh}" fill="${esc(c)}"/><rect x="194" y="${y}" width="5" height="${zh}" fill="${esc(c)}"/><rect x="204" y="${y}" width="3" height="${zh}" fill="${esc(c)}"/>`;
+    return `<rect x="150" y="${y}" width="64" height="${zh}" fill="${safeColor(core)}"/>
+      <rect x="172" y="${y}" width="16" height="${zh}" fill="${safeColor(c)}"/><rect x="194" y="${y}" width="5" height="${zh}" fill="${safeColor(c)}"/><rect x="204" y="${y}" width="3" height="${zh}" fill="${safeColor(c)}"/>`;
   }).join("");
   const h = Math.max(96, 14 + cols * 26);
   return `<svg class="mc-svg" viewBox="0 0 ${W} ${h}" width="${W}" height="${h}">${plateRect(W, h - 12)}${top}${side}

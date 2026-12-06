@@ -1,6 +1,7 @@
 // The designer tab: pick settings to search, run them through the real slicer,
 // and choose a point on the Pareto front with importance sliders and limits.
-import { fmtTime, fmtDelta } from "./charts.js";
+import { baselineOf, compareWithCurrent, escapeHtml as esc, fmtDelta, fmtTime, goalDelta, goalLabel, goalValue, keepFocus, latest, parseHM, pollEvery, seg, term,
+  withButton } from "./shared.js";
 
 const NS = "http://www.w3.org/2000/svg";
 const svgEl = (tag, attrs = {}, parent) => {
@@ -9,39 +10,14 @@ const svgEl = (tag, attrs = {}, parent) => {
   if (parent) parent.appendChild(e);
   return e;
 };
-const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 
 const ui = {
   catalog: null, catalogPlate: null, searches: [], selected: null, picked: null, manual: false,
   weights: { time_s: 5, grams: 3, stiffness: 3, quality: 0, cost: 0, near_cap_s: 0 },
   limits: { maxTime: "", minStiffness: "" }, yGoal: "grams", checked: new Set(["bridge_speed", "top_shell_layers"]),
-  values: {},
+  values: {}, listSig: null, resultsSig: null,
 };
-
-function goalValue(goal, v) {
-  if (v == null) return "–";
-  if (goal === "time_s" || goal === "near_cap_s") return fmtTime(v);
-  if (goal === "grams") return `${v.toFixed(2)} g`;
-  if (goal === "stiffness" || goal === "quality") return `${v.toFixed(1)}%`;
-  if (goal === "cost") return v.toFixed(2);
-  return String(v);
-}
-
-function goalDelta(goal, d, better) {
-  if (Math.abs(d) < 1e-9) return { text: "same", cls: "" };
-  const good = better === "higher" ? d > 0 : d < 0;
-  const text = goal === "time_s" || goal === "near_cap_s" ? fmtDelta(d) :
-    `${d < 0 ? "−" : "+"}${goal === "stiffness" || goal === "quality" ? Math.abs(d).toFixed(1) + " pt" : goal === "grams" ? Math.abs(d).toFixed(2) + " g" : Math.abs(d).toFixed(2)}`;
-  return { text, cls: good ? "good" : "bad" };
-}
-
-function parseHM(text) {
-  const m = String(text).trim().match(/^(\d+)\s*h\s*(\d+)?\s*m?$|^(\d+):(\d{1,2})$|^(\d+)\s*m(in)?$/i);
-  if (!m) return null;
-  if (m[1] != null) return (+m[1]) * 3600 + (+(m[2] || 0)) * 60;
-  if (m[3] != null) return (+m[3]) * 3600 + (+m[4]) * 60;
-  return (+m[5]) * 60;
-}
+const requests = latest();  // only the newest list of searches draws: never another plate's under this plate
 
 function start(app) {
   // Bambu Studio projects only for now: these tabs try the single-color settings, and how Snapmaker Orca
@@ -65,16 +41,21 @@ function start(app) {
       </div>
       <div class="d-results" id="d-results"><p class="muted">Pick settings and start a search. Results appear as each slice finishes.</p></div>
     </div>`;
-  section.querySelector("#d-sens").onclick = () => create(app, "sensitivity");
-  section.querySelector("#d-grid").onclick = () => create(app, "grid");
-  setInterval(() => { if (app.state.tab === "designer") refreshSearches(app); }, 2000);
+  section.querySelector("#d-sens").onclick = (e) => create(app, "sensitivity", e.currentTarget);
+  section.querySelector("#d-grid").onclick = (e) => create(app, "grid", e.currentTarget);
+  pollEvery(2000, () => app.state.tab === "designer" && !!ui.catalog, () => refreshSearches(app));
 }
 
+// The settings this plate can search. False when the plate changed while they loaded.
 async function loadCatalog(app) {
-  if (ui.catalogPlate === app.state.plate && ui.catalog) return;
-  ui.catalog = await app.api(`catalog?plate=${app.state.plate}`);
-  ui.catalogPlate = app.state.plate;
+  const plate = app.state.plate;
+  if (ui.catalogPlate === plate && ui.catalog) return true;
+  const catalog = await app.api(`catalog?plate=${seg(plate)}`);
+  if (plate !== app.state.plate) return false;
+  ui.catalog = catalog;
+  ui.catalogPlate = plate;
   for (const k of ui.catalog.knobs) if (!(k.key in ui.values)) ui.values[k.key] = k.values.join(", ");
+  return true;
 }
 
 function knobList() {
@@ -86,10 +67,10 @@ function knobList() {
 function renderKnobs(app) {
   const box = document.getElementById("d-knobs");
   box.innerHTML = ui.catalog.knobs.map((k) => `
-    <div class="d-knob" title="${esc(k.explain + (k.note ? " " + k.note : ""))}">
-      <label class="check"><input type="checkbox" data-key="${k.key}" ${ui.checked.has(k.key) ? "checked" : ""}>
-        ${esc(k.label)}${k.scope === "print-wide" ? ' <span class="muted small">(print-wide)</span>' : ""}</label>
-      <input type="text" data-values="${k.key}" value="${esc(ui.values[k.key])}" aria-label="Values for ${esc(k.label)}">
+    <div class="d-knob">
+      <label class="check"><input type="checkbox" data-key="${esc(k.key)}" ${ui.checked.has(k.key) ? "checked" : ""}>
+        ${term(k.label, (k.explain || "") + (k.note ? " " + k.note : ""))}${k.scope === "print-wide" ? ' <span class="muted small">(print-wide)</span>' : ""}</label>
+      <input type="text" data-values="${esc(k.key)}" value="${esc(ui.values[k.key])}" aria-label="Values for ${esc(k.label)}">
       <span class="muted small">now ${esc(k.current ?? "varies")}</span>
     </div>`).join("");
   for (const cb of box.querySelectorAll("input[type=checkbox]")) cb.onchange = () => {
@@ -104,7 +85,7 @@ function renderCount(app) {
   const knobs = knobList();
   const alone = 1 + knobs.reduce((n, k) => n + k.values.length, 0);
   const all = knobs.reduce((n, k) => n * Math.max(1, k.values.length), 1);
-  const base = app.state.runs.find((r) => r.plate === app.state.plate && r.kind === "baseline");
+  const base = baselineOf(app);
   const per = base && base.metrics ? base.metrics.wall_s : null;
   const est = (n) => (per ? ` (about ${fmtTime(n * per)} of slicing)` : "");
   document.getElementById("d-count").textContent = knobs.length
@@ -112,49 +93,76 @@ function renderCount(app) {
     : "Tick at least one setting.";
 }
 
-async function create(app, kind) {
+async function create(app, kind, button) {
   const err = document.getElementById("d-error");
   err.textContent = "";
   const knobs = knobList();
   if (!knobs.length) { err.textContent = "Tick at least one setting to search."; return; }
   if (knobs.some((k) => !k.values.length)) { err.textContent = "Every ticked setting needs at least one value."; return; }
-  try {
+  await withButton(button, async () => {
     const s = await app.api("searches", { method: "POST", body: { plate: app.state.plate, kind, knobs } });
     ui.selected = s.id;
     ui.manual = false;
-    await refreshSearches(app);
-  } catch (e) {
-    err.textContent = e.message;
-  }
+    await refreshSearches(app, true);
+  }, (message) => { err.textContent = message; });
 }
 
-async function refreshSearches(app) {
-  const data = await app.api(`searches?plate=${app.state.plate}`);
+// The plate's searches, as the app has them now. The timer's own failures are let pass (what is
+// shown stays); a failure right after an action is the action's to report (`strict`).
+async function refreshSearches(app, strict = false) {
+  const token = requests.next();
+  const plate = app.state.plate;
+  let data;
+  try {
+    data = await app.api(`searches?plate=${seg(plate)}`);
+  } catch (e) {
+    if (strict) throw e;
+    return;
+  }
+  if (!requests.current(token) || plate !== app.state.plate || ui.catalogPlate !== plate) return;  // a late answer
   ui.searches = data.searches;
   if (!ui.selected || !ui.searches.find((s) => s.id === ui.selected)) ui.selected = ui.searches[0]?.id || null;
   renderSearchList(app);
   renderResults(app);
 }
 
+// Redrawn only when what it lists changes, and then with keyboard focus put back where it was:
+// the timer must not take focus off Stop, Continue or Delete every two seconds.
 function renderSearchList(app) {
   const list = document.getElementById("d-searches");
+  const sig = JSON.stringify([ui.selected, ui.searches.map((s) => [s.id, s.kind, s.by, s.knobs.map((k) => k.key), s.counts, s.total, s.eta_s])]);
+  if (sig === ui.listSig) return;
+  ui.listSig = sig;
+  keepFocus(list, () => buildSearchList(app, list));
+}
+
+function buildSearchList(app, list) {
   if (!ui.searches.length) { list.innerHTML = `<li class="muted small">None yet.</li>`; return; }
   list.innerHTML = "";
   for (const s of ui.searches) {
     const li = document.createElement("li");
     li.className = "d-search" + (s.id === ui.selected ? " on" : "");
-    const done = s.counts.done, total = s.total;
-    const left = s.counts.queued + s.counts.active;
+    const done = Number(s.counts.done) || 0, total = Number(s.total) || 0;
+    const left = (Number(s.counts.queued) || 0) + (Number(s.counts.active) || 0);
+    const failed = Number(s.counts.error) || 0, stopped = Number(s.counts.cancelled) || 0;
     const what = s.knobs.map((k) => k.key).join(", ");
-    li.innerHTML = `<button type="button" class="link d-open">${s.kind === "grid" ? "All combinations" : "Each alone"} of ${esc(what)}${s.by ? " (from Optimize)" : ""}</button>
-      <div class="muted small">${done} of ${total} sliced${left ? `, ${left} to go${s.eta_s ? `, about ${fmtTime(s.eta_s)}` : ""}` : ""}${s.counts.error ? `, ${s.counts.error} failed` : ""}${s.counts.cancelled ? `, ${s.counts.cancelled} stopped` : ""}</div>
+    li.innerHTML = `<button type="button" class="link d-open" data-search="${esc(s.id)}" data-do="open">${s.kind === "grid" ? "All combinations" : "Each alone"} of ${esc(what)}${s.by ? " (from Optimize)" : ""}</button>
+      <div class="muted small">${done} of ${total} sliced${left ? `, ${left} to go${s.eta_s ? `, about ${fmtTime(s.eta_s)}` : ""}` : ""}${failed ? `, ${failed} failed` : ""}${stopped ? `, ${stopped} stopped` : ""}</div>
       <div class="run-actions"></div>`;
     li.querySelector(".d-open").onclick = () => { ui.selected = s.id; ui.manual = false; renderSearchList(app); renderResults(app); };
     const act = li.querySelector(".run-actions");
-    const btn = (text, fn) => { const b = document.createElement("button"); b.type = "button"; b.className = "link"; b.textContent = text; b.onclick = fn; act.appendChild(b); };
-    if (left) btn("Stop", async () => { await app.api(`searches/${s.id}/cancel`, { method: "POST" }); refreshSearches(app); });
-    if (s.counts.cancelled || s.counts.error) btn("Continue", async () => { await app.api(`searches/${s.id}/resume`, { method: "POST" }); refreshSearches(app); });
-    btn("Delete", async () => { await app.api(`searches/${s.id}`, { method: "DELETE" }); if (ui.selected === s.id) ui.selected = null; refreshSearches(app); });
+    const btn = (text, fn) => {
+      const b = document.createElement("button");
+      b.type = "button"; b.className = "link"; b.textContent = text;
+      b.dataset.search = s.id; b.dataset.do = text.toLowerCase();
+      b.onclick = () => withButton(b, fn);  // a failed request is said, and the button works again
+      act.appendChild(b);
+    };
+    if (left) btn("Stop", async () => { await app.api(`searches/${seg(s.id)}/cancel`, { method: "POST" }); await refreshSearches(app, true); });
+    if (s.counts.cancelled || s.counts.error) btn("Continue", async () => { await app.api(`searches/${seg(s.id)}/resume`, { method: "POST" }); await refreshSearches(app, true); });
+    btn("Delete", async () => {
+      if (!window.confirm("Delete this search? Its slices stay in the cache, so searching again is quick.")) return;
+      await app.api(`searches/${seg(s.id)}`, { method: "DELETE" }); if (ui.selected === s.id) ui.selected = null; await refreshSearches(app, true); });
     list.appendChild(li);
   }
 }
@@ -211,12 +219,16 @@ function pickIndex(pts) {
 function renderResults(app) {
   const box = document.getElementById("d-results");
   const s = ui.searches.find((x) => x.id === ui.selected);
-  if (!s) { box.innerHTML = `<p class="muted">Pick settings and start a search. Results appear as each slice finishes.</p>`; return; }
+  if (!s) {
+    if (ui.resultsSig !== "none") box.innerHTML = `<p class="muted">Pick settings and start a search. Results appear as each slice finishes.</p>`;
+    ui.resultsSig = "none";
+    return;
+  }
   const pts = points(s);
-  const base = app.state.runs.find((r) => r.plate === s.plate && r.kind === "baseline");
+  const base = baselineOf(app, s.plate);
   const baseGoals = base && base.goals;
   const goalsAvail = Object.keys(ui.catalog.goals).filter((g) => pts.some((p) => p[g] != null));
-  const pct = Math.round((100 * s.counts.done) / s.total);
+  const pct = s.total ? Math.round((100 * s.counts.done) / s.total) : 0;
   if (!box.querySelector(".d-controls")) {
     box.innerHTML = `
       <div class="d-progress"><div class="bar"><span></span></div><span class="muted small" id="d-prog"></span></div>
@@ -224,12 +236,13 @@ function renderResults(app) {
         <div id="d-weights" class="d-weights"></div>
         <div class="d-limits">
           <label class="field">Max print time <input type="text" id="d-maxtime" placeholder="2h30m" value="${esc(ui.limits.maxTime)}"></label>
-          <label class="field">Min stiffness % <input type="text" id="d-minstiff" placeholder="85" value="${esc(ui.limits.minStiffness)}"></label>
+          <label class="field">Min strength % <input type="text" id="d-minstiff" placeholder="85" value="${esc(ui.limits.minStiffness)}"></label>
           <label class="field">Up the chart <select id="d-y"></select></label>
         </div>
       </div>
       <div class="d-plot" id="d-plot"></div>
       <div id="d-picked" class="d-picked"></div>
+      <div id="d-table"></div>
       <div id="d-tornado"></div>`;
     box.querySelector("#d-maxtime").oninput = (e) => { ui.limits.maxTime = e.target.value; ui.manual = false; renderResults(app); };
     box.querySelector("#d-minstiff").oninput = (e) => { ui.limits.minStiffness = e.target.value; ui.manual = false; renderResults(app); };
@@ -238,12 +251,12 @@ function renderResults(app) {
   box.querySelector(".d-progress .bar span").style.width = `${pct}%`;
   box.querySelector("#d-prog").textContent = `${s.counts.done} of ${s.total} sliced` +
     (s.counts.queued + s.counts.active ? `, about ${s.eta_s ? fmtTime(s.eta_s) : "a moment"} to go` : "") +
-    (s.counts.error ? `. ${s.counts.error} failed: ${esc(s.candidates.find((c) => c.status === "error")?.error || "")}` : "") +
+    (s.counts.error ? `. ${s.counts.error} failed: ${s.candidates.find((c) => c.status === "error")?.error || ""}` : "") +
     (s.counts.other_version ? `. ${s.counts.other_version} measured with another Bambu Studio version, left out (re-measure them under Runs)` : "");
   const ysel = box.querySelector("#d-y");
   const yOpts = goalsAvail.filter((g) => g !== "time_s");
   if (ysel.options.length !== yOpts.length) {
-    ysel.innerHTML = yOpts.map((g) => `<option value="${g}">${esc(ui.catalog.goals[g].label)}</option>`).join("");
+    ysel.innerHTML = yOpts.map((g) => `<option value="${esc(g)}">${esc(goalLabel(g, ui.catalog.goals[g]))}</option>`).join("");
   }
   if (!yOpts.includes(ui.yGoal)) ui.yGoal = yOpts[0];
   ysel.value = ui.yGoal;
@@ -252,9 +265,38 @@ function renderResults(app) {
     const i = pickIndex(pts);
     ui.picked = i == null ? null : pts[i].c.run_id;
   }
+  // The chart, the picked candidate and the effects are drawn again only when what they show
+  // changed (or the chart has another width), with keyboard focus put back: not every poll.
+  const sig = JSON.stringify([s.id, s.kind, pts.map((p) => [p.c.run_id, p.c.goals]), baseGoals, ui.picked, ui.manual,
+    ui.weights, ui.limits, ui.yGoal, document.getElementById("d-plot").clientWidth]);
+  if (sig === ui.resultsSig) return;
+  ui.resultsSig = sig;
   drawScatter(app, pts, baseGoals);
-  renderPicked(app, pts, baseGoals);
+  keepFocus(document.getElementById("d-picked"), () => renderPicked(app, pts, baseGoals));
+  keepFocus(document.getElementById("d-table"), () => renderTable(app, pts));
   renderTornado(s, baseGoals);
+}
+
+// The chart's candidates as a table: what each dot is and how it stands, readable without a
+// pointer, with a button to pick one (what a click on its dot does).
+function renderTable(app, pts) {
+  const box = document.getElementById("d-table");
+  if (!pts.length) { box.innerHTML = ""; return; }
+  const goals = Object.keys(ui.catalog.goals).filter((g) => pts.some((p) => p[g] != null));
+  const weighted = Object.entries(ui.weights).filter(([g, w]) => w > 0 && pts.every((p) => p[g] != null)).map(([g]) => g);
+  const front = pareto(pts, weighted.length ? weighted : ["time_s", ui.yGoal]);
+  const ok = feasibleIdx(pts);
+  const order = pts.map((p, i) => i).sort((a, b) => pts[a].time_s - pts[b].time_s);
+  const rows = order.map((i) => {
+    const p = pts[i], picked = p.c.run_id === ui.picked;
+    const stands = !ok[i] ? "outside your limits" : front[i] ? "on the front: nothing beats it on every goal" : "beaten on every goal by another";
+    return `<tr class="${picked ? "d-row-on" : ""}"><td>${esc(p.c.label)}</td>${goals.map((g) => `<td>${goalValue(g, p[g])}</td>`).join("")}
+      <td>${stands}</td><td><button type="button" class="link" data-pick="${esc(p.c.run_id)}" aria-pressed="${picked}">${picked ? "Picked" : "Pick"}</button></td></tr>`;
+  }).join("");
+  box.innerHTML = `<details class="d-cands" ${ui.tableOpen ? "open" : ""}><summary>The ${pts.length} candidates as a table</summary>
+    <div class="chart"><table class="table d-ctable"><tr><th>Settings</th>${goals.map((g) => `<th>${esc(goalLabel(g, ui.catalog.goals[g]))}</th>`).join("")}<th>How it stands</th><th><span class="visually-hidden">Pick</span></th></tr>${rows}</table></div></details>`;
+  box.querySelector("details").ontoggle = (e) => { ui.tableOpen = e.target.open; };
+  for (const b of box.querySelectorAll("[data-pick]")) b.onclick = () => { ui.picked = b.dataset.pick; ui.manual = true; renderResults(app); };
 }
 
 function renderWeights(app, goalsAvail) {
@@ -264,9 +306,10 @@ function renderWeights(app, goalsAvail) {
   box.dataset.key = key;
   box.innerHTML = goalsAvail.map((g) => {
     const meta = ui.catalog.goals[g];
-    const tag = meta.source === "proxy" && !/proxy/i.test(meta.label) ? " (proxy)" : "";
-    return `<label class="field d-weight" title="${esc(meta.explain || "")}">${esc(meta.label)}${tag}: matters
-      <input type="range" min="0" max="10" step="1" value="${ui.weights[g] ?? 0}" data-goal="${g}"><output>${ui.weights[g] ?? 0}</output></label>`;
+    const label = g === "cost" ? meta.label : goalLabel(g, meta);
+    const tag = meta.source === "proxy" && !/proxy/i.test(label) ? " (proxy)" : "";
+    return `<label class="field d-weight"><span>${term(label + tag, meta.explain)}: matters</span>
+      <input type="range" min="0" max="10" step="1" value="${Number(ui.weights[g]) || 0}" data-goal="${esc(g)}"><output>${Number(ui.weights[g]) || 0}</output></label>`;
   }).join("");
   for (const r of box.querySelectorAll("input[type=range]")) r.oninput = () => {
     ui.weights[r.dataset.goal] = +r.value;
@@ -291,7 +334,7 @@ function drawScatter(app, pts, baseGoals) {
   const [y0, y1] = pad(Math.min(...ys), Math.max(...ys));
   const X = (v) => m.l + ((v - x0) / (x1 - x0)) * iw;
   const Y = (v) => m.t + ih - ((v - y0) / (y1 - y0)) * ih;
-  const svg = svgEl("svg", { width, height, role: "img", "aria-label": "Candidates: print time against the chosen goal" }, box);
+  const svg = svgEl("svg", { width, height, role: "img", "aria-label": "Candidates: print time against the chosen goal. The same candidates are in the table below the chart." }, box);
   for (let k = 0; k <= 4; k++) {
     const v = y0 + ((y1 - y0) * k) / 4;
     svgEl("line", { x1: m.l, x2: m.l + iw, y1: Y(v), y2: Y(v), class: "axis" }, svg);
@@ -313,7 +356,7 @@ function drawScatter(app, pts, baseGoals) {
     const tip = document.getElementById("tooltip");
     c.addEventListener("mouseenter", (ev) => {
       tip.innerHTML = `<strong>${esc(p.c.label)}</strong><br>${goalValue("time_s", p.time_s)}, ${goalValue("grams", p.grams)}` +
-        (p.stiffness != null ? `, stiffness ${p.stiffness.toFixed(1)}%` : "") + (isFront ? "" : `<br><span class="muted">${ok[i] ? "dominated" : "outside your limits"}</span>`);
+        (p.stiffness != null ? `, strength ${p.stiffness.toFixed(1)}%` : "") + (isFront ? "" : `<br><span class="muted">${ok[i] ? "dominated" : "outside your limits"}</span>`);
       tip.style.left = `${ev.clientX + 14}px`; tip.style.top = `${ev.clientY + 14}px`; tip.hidden = false;
     });
     c.addEventListener("mouseleave", () => { tip.hidden = true; });
@@ -337,7 +380,8 @@ function renderPicked(app, pts, baseGoals) {
   const stats = goals.map((g) => {
     const meta = ui.catalog.goals[g];
     const d = baseGoals && baseGoals[g] != null ? goalDelta(g, p[g] - baseGoals[g], meta.better) : null;
-    return `<div class="stat"><div class="label">${esc(meta.label)}${meta.source === "proxy" && !/proxy/i.test(meta.label) ? " (proxy)" : ""}</div>
+    const label = goalLabel(g, meta);
+    return `<div class="stat"><div class="label">${esc(label)}${meta.source === "proxy" && !/proxy/i.test(label) ? " (proxy)" : ""}</div>
       <div class="value">${goalValue(g, p[g])}</div>${d ? `<div class="delta ${d.cls}">${d.text} vs current</div>` : ""}</div>`;
   }).join("");
   const assign = Object.entries(p.c.assignment);
@@ -349,21 +393,14 @@ function renderPicked(app, pts, baseGoals) {
       <button type="button" class="primary" id="d-compare">Compare with current, layer by layer</button>
       <button type="button" class="ghost" id="d-save">Save as .3mf</button>
     </div>
-    <p class="muted small">Stiffness is a proxy and surface quality isn't measured: print a test piece before a batch.</p>`;
-  box.querySelector("#d-compare").onclick = async () => {
-    await app.api(`runs/${p.c.run_id}/pin`, { method: "POST", body: { pinned: true } });
-    await app.poll();
-    const base = app.state.runs.find((r) => r.plate === app.state.plate && r.kind === "baseline");
-    app.state.A = base ? base.id : app.state.A;
-    app.state.B = p.c.run_id;
-    app.renderRuns();
-    app.switchTab("layers");
-  };
-  box.querySelector("#d-save").onclick = async () => {
+    <p class="muted small">Strength and quality are proxies worked out from the toolpaths, not measurements of a print: print a test piece before a batch.</p>`;
+  const compare = box.querySelector("#d-compare"), save = box.querySelector("#d-save");
+  compare.onclick = () => withButton(compare, () => compareWithCurrent(app, p.c.run_id));
+  save.onclick = () => withButton(save, async () => {
     const run = app.state.runs.find((r) => r.id === p.c.run_id) || { id: p.c.run_id, label: p.c.label };
     if (!assign.length) { window.alert("These are your current settings; there is nothing new to save."); return; }
     await app.saveRun(run);
-  };
+  });
 }
 
 function renderTornado(s, baseGoals) {
@@ -399,14 +436,18 @@ function renderTornado(s, baseGoals) {
 }
 
 async function render(app) {
-  await loadCatalog(app);
+  if (!(await loadCatalog(app))) return;  // the plate changed while its settings loaded: its own render follows
   if (document.getElementById("d-knobs").dataset.plate !== String(app.state.plate)) {
     document.getElementById("d-knobs").dataset.plate = String(app.state.plate);
     renderKnobs(app);
     ui.selected = null;
+    ui.searches = [];
+    ui.listSig = null;
+    ui.resultsSig = null;
+    document.getElementById("d-searches").innerHTML = "";
     document.getElementById("d-results").innerHTML = "";
   }
-  await refreshSearches(app);
+  await refreshSearches(app, true);
 }
 
 if (window.slicerApp) start(window.slicerApp);

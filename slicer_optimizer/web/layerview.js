@@ -1,6 +1,7 @@
 // Draws one layer's toolpaths for run A (and B) on canvases that share one view,
 // so panning or zooming either pane moves both.
 import { featureColor, rampColor, TRAVEL_COLOR } from "./colors.js";
+import { escapeHtml, safeColor } from "./shared.js";
 
 // Each extrusion is analysis.ext_fields long (x0 y0 x1 y1 width height speed flow time feature tool);
 // readers take the count from there, so a field added at the end doesn't break them.
@@ -9,7 +10,18 @@ const TRAV = 5;   // x0 y0 x1 y1 time
 const TOOL = 10;
 const NO_TOOL = 255;
 // A lighter plate when lines are drawn in their filament's color: black filament on the dark plate is invisible
-const FILAMENT_PLATE = { bg: "#8f949b", grid: "#9da2a9" };
+const FILAMENT_PLATE = { bg: "#8f949b", grid: "#9da2a9", ink: "#1e1b16" };  // dark text on the gray plate (5.6:1)
+
+// What the pointer is over, as the tooltip's markup. The feature is a tag read from the G-code:
+// text from the file, so it is escaped here.
+export function segmentTip(hit) {
+  const run = hit.run === 0 ? "A" : "B";
+  return `<strong>${escapeHtml(hit.feature ?? "Unknown")}</strong> <span class="muted">(${run})</span><br>` +
+    (hit.slot ? `filament ${escapeHtml(hit.slot)}<br>` : "") +
+    `${hit.speed.toFixed(0)} mm/s, ${hit.flow.toFixed(1)} mm³/s<br>` +
+    `line ${hit.width.toFixed(2)} × ${hit.height.toFixed(2)} mm, ${hit.length.toFixed(2)} mm long<br>` +
+    `${hit.time < 1 ? (hit.time * 1000).toFixed(0) + " ms" : hit.time.toFixed(1) + " s"} at X ${hit.x.toFixed(1)} Y ${hit.y.toFixed(1)}`;
+}
 
 export function parseLayer(buffer, stride = EXT) {
   const head = new Uint32Array(buffer, 0, 2);
@@ -38,7 +50,8 @@ export class LayerView {
 
   set({ a, b, featuresA, featuresB, colorBy, showTravel, overlay, cap, seamsA, seamsB, showSeams, filamentColors }) {
     this.data = [a || null, b || null];
-    this.filamentColors = filamentColors || {};   // slot (1-based) -> CSS color
+    // slot (1-based) -> CSS color, each checked: a file's color never reaches the canvas as written
+    this.filamentColors = Object.fromEntries(Object.entries(filamentColors || {}).map(([slot, c]) => [slot, safeColor(c)]));
     this.seams = [seamsA || [], seamsB || []];
     this.showSeams = !!showSeams;
     this.features = [featuresA || [], featuresB || []];
@@ -89,6 +102,19 @@ export class LayerView {
       this.draw(0);
       if (!this.overlay) this.draw(1);
     });
+  }
+
+  // Keyboard pan (in eighths of the pane) and zoom about the pane's middle
+  pan(dx, dy) {
+    const c = this.canvases[0];
+    this.view.cx += (dx * (c.clientWidth || 600)) / 8 / this.view.scale;
+    this.view.cy += (dy * (c.clientHeight || 400)) / 8 / this.view.scale;
+    this.redraw();
+  }
+
+  zoom(k) {
+    this.view.scale = Math.max(0.5, Math.min(400, this.view.scale * k));
+    this.redraw();
   }
 
   toScreen(x, y, w, h) {
@@ -171,8 +197,9 @@ export class LayerView {
     const candidates = [0.5, 1, 2, 5, 10, 20, 50, 100];
     const mm = candidates.find((m) => m * v.scale >= 60) || 100;
     const px = mm * v.scale;
-    ctx.strokeStyle = "#e9e1cf";
-    ctx.fillStyle = "#e9e1cf";
+    const ink = this.plateColors().ink || "#e9e1cf";
+    ctx.strokeStyle = ink;
+    ctx.fillStyle = ink;
     ctx.lineWidth = 2;
     ctx.beginPath();
     ctx.moveTo(w - 16 - px, h - 16);
@@ -319,13 +346,7 @@ export class LayerView {
       const r = canvas.getBoundingClientRect();
       const hit = this.nearest(pane, ev.clientX - r.left, ev.clientY - r.top);
       if (!hit) { this.tooltip.hidden = true; return; }
-      const run = hit.run === 0 ? "A" : "B";
-      this.tooltip.innerHTML =
-        `<strong>${hit.feature}</strong> <span class="muted">(${run})</span><br>` +
-        (hit.slot ? `filament ${hit.slot}<br>` : "") +
-        `${hit.speed.toFixed(0)} mm/s, ${hit.flow.toFixed(1)} mm³/s<br>` +
-        `line ${hit.width.toFixed(2)} × ${hit.height.toFixed(2)} mm, ${hit.length.toFixed(2)} mm long<br>` +
-        `${hit.time < 1 ? (hit.time * 1000).toFixed(0) + " ms" : hit.time.toFixed(1) + " s"} at X ${hit.x.toFixed(1)} Y ${hit.y.toFixed(1)}`;
+      this.tooltip.innerHTML = segmentTip(hit);
       this.tooltip.style.left = `${ev.clientX + 14}px`;
       this.tooltip.style.top = `${ev.clientY + 14}px`;
       this.tooltip.hidden = false;

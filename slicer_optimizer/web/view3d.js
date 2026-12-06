@@ -1,9 +1,11 @@
 // 3D view of a run's toolpaths. three.js comes from cdn.jsdelivr.net and is only
 // loaded when this tab opens, so the rest of the app works offline.
 import { featureColor } from "./colors.js";
+import { latest, seg } from "./shared.js";
 
 const ui = { three: null, scene: null, camera: null, renderer: null, controls: null, lines: null, seams: null,
-             runId: null, layerStarts: [], lo: 1, hi: null, which: "A", showSeams: false };
+             shown: null, layerStarts: [], lo: 1, hi: null, which: "A", showSeams: false };
+const requests = latest();  // only the newest load draws; a late bundle for another run is dropped
 
 function start(app) {
   const section = app.registerTab("view3d", "3D", () => render(app));
@@ -14,9 +16,9 @@ function start(app) {
       <label class="slider"><span>To layer</span><input type="range" id="v3-hi" min="1" max="1" value="1"><output id="v3-hi-out"></output></label>
       <label class="check"><input type="checkbox" id="v3-seams" aria-label="Show seams"> Seams</label>
     </div>
-    <div class="v3-wrap"><canvas id="v3"></canvas><div class="v3-note" id="v3-note"></div></div>
-    <p class="muted small">Drag to orbit, right-drag to pan, scroll to zoom. Lines follow the extrusion paths, colored by feature; white dots are where outer walls start (seams).</p>`;
-  section.querySelector("#v3-run").onchange = (e) => { ui.which = e.target.value; ui.runId = null; render(app); };
+    <div class="v3-wrap"><canvas id="v3" tabindex="0" role="application" aria-label="3D view of the toolpaths. Arrow keys move the view, Shift with an arrow turns it, plus and minus zoom."></canvas><div class="v3-note" id="v3-note" role="status"></div></div>
+    <p class="muted small">Drag to orbit, right-drag to pan, scroll to zoom. With the keyboard, focus the view: the arrow keys move it, Shift with an arrow turns it, + and − zoom. Lines follow the extrusion paths, colored by feature; white dots are where outer walls start (seams).</p>`;
+  section.querySelector("#v3-run").onchange = (e) => { ui.which = e.target.value; render(app); };
   section.querySelector("#v3-lo").oninput = (e) => { ui.lo = +e.target.value; if (ui.lo > ui.hi) { ui.hi = ui.lo; section.querySelector("#v3-hi").value = ui.hi; } range(); };
   section.querySelector("#v3-hi").oninput = (e) => { ui.hi = +e.target.value; if (ui.hi < ui.lo) { ui.lo = ui.hi; section.querySelector("#v3-lo").value = ui.lo; } range(); };
   section.querySelector("#v3-seams").onchange = (e) => { ui.showSeams = e.target.checked; if (ui.seams) ui.seams.visible = ui.showSeams; frame(); };
@@ -46,6 +48,16 @@ function setup() {
   ui.camera.up.set(0, 0, 1);
   ui.controls = new OrbitControls(ui.camera, canvas);
   ui.controls.addEventListener("change", frame);
+  // keyboard: OrbitControls' own arrow keys (move; with Shift, turn) on the canvas, and zoom here
+  if (ui.controls.listenToKeyEvents) ui.controls.listenToKeyEvents(canvas);
+  canvas.addEventListener("keydown", (e) => {
+    const k = { "+": 0.8, "=": 0.8, "-": 1.25, "_": 1.25 }[e.key];
+    if (!k) return;
+    ui.camera.position.sub(ui.controls.target).multiplyScalar(k).add(ui.controls.target);
+    ui.controls.update();
+    frame();
+    e.preventDefault();
+  });
   new ResizeObserver(() => frame()).observe(canvas);
 }
 
@@ -75,16 +87,41 @@ function range() {
   frame();
 }
 
+// Takes the toolpaths off the scene: the run they belonged to is no longer the one to show.
+function clearScene() {
+  ui.shown = null;
+  if (ui.lines) { ui.scene.remove(ui.lines); ui.lines.geometry.dispose(); ui.lines = null; }
+  if (ui.seams) { ui.scene.remove(ui.seams); ui.seams.geometry.dispose(); ui.seams = null; }
+  frame();
+}
+
 async function render(app) {
+  const token = requests.next();
   const run = app.runById(ui.which === "B" ? app.state.B : app.state.A);
   const note = document.getElementById("v3-note");
-  if (!run || run.status !== "done") { note.textContent = ui.which === "B" ? "Pick a run as B to see it here." : ""; return; }
+  if (!run || run.status !== "done") {
+    clearScene();
+    note.textContent = ui.which === "B" ? "Pick a run as B to see it here."
+      : run && run.status === "error" ? "Nothing to show: this plate couldn't be sliced."
+      : "The toolpaths appear when this plate has been sliced.";
+    return;
+  }
   if (!(await loadThree())) return;
+  if (!requests.current(token)) return;
   if (!ui.renderer) setup();
-  if (ui.runId === run.id) { frame(); return; }
-  ui.runId = run.id;
+  const key = app.runKey(run);  // the same run measured again has a new key, and is loaded again
+  if (ui.shown === key) { frame(); return; }
   note.textContent = "Loading toolpaths…";
-  const [buf, an] = await Promise.all([app.api(`runs/${run.id}/bundle`), app.analysisOf(run)]);
+  let buf, an;
+  try {
+    [buf, an] = await Promise.all([app.api(`runs/${seg(run.id)}/bundle`), app.analysisOf(run)]);
+  } catch (e) {
+    // not remembered as shown: opening the tab or picking the run again tries once more
+    if (requests.current(token)) note.textContent = `The toolpaths couldn't be loaded: ${e.message}. Open this tab again to retry.`;
+    return;
+  }
+  if (!requests.current(token)) return;
+  ui.shown = key;
   const { THREE } = ui.three;
   const head = new DataView(buf);
   const stride = (an.ext_fields || []).length || 11;   // floats per extrusion segment

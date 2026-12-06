@@ -14,14 +14,25 @@ import io
 import json
 import os
 import re
+import uuid
 import zipfile
+import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from xml.etree import ElementTree as ET
 from xml.sax.saxutils import escape
 
+from . import paths
+
 PROJECT_SETTINGS = "Metadata/project_settings.config"
 MODEL_SETTINGS = "Metadata/model_settings.config"
+# The two settings files are text of some tens of kilobytes (a few megabytes with thousands of
+# objects). A project file comes from anywhere: an entry that claims to unpack to more than this
+# is refused before it is unpacked.
+MAX_CONFIG_BYTES = 64 << 20
+# What reading a zip entry raises when the file is damaged or made to be: a broken archive or
+# deflate stream, a compression method Python lacks, an encrypted entry, a file cut short
+UNREADABLE = (zipfile.BadZipFile, zlib.error, NotImplementedError, RuntimeError, EOFError)
 
 # Object/part metadata that describes the mesh rather than overriding a setting.
 DESCRIPTIVE_KEYS = {
@@ -89,33 +100,42 @@ class Change:
 
 class Project:
     def __init__(self, path: str | os.PathLike, presets=None, data: bytes | None = None):
-        """`data`: the file's bytes, read once. Reading and rebuilding then use this
-        snapshot even if the file changes on disk (Bambu Studio saving over it)."""
+        """`data`: the file's bytes, when the caller has read them already. Either way the file is
+        read once: the settings, every variant built and what is sliced as "current" come from
+        the same bytes even if the file changes on disk (the slicer saving over it while a trial
+        runs). Anything wrong with the file is a ProjectError that names it."""
         self.path = Path(path)
-        self._presets = presets
-        self._data = data
+        self._given_presets = presets          # stand-in presets (tests): used as they are
+        self._presets = None                   # (the slicer's stamp, its SystemPresets)
+        self._slicer = None                    # (both slicers' stamps, the slicer)
+        self._rebase = None                    # (the slicer's stamp, rebase.Rebased)
+        self._application: tuple | None = None
+        self._data = data if data is not None else self.path.read_bytes()
         self.notes: list[str] = []  # remarks from the last build()
+        name = self.path.name
+        self._print_raw, self._model_raw = _read_configs(self._data, name)
         try:
-            with zipfile.ZipFile(self._source()) as z:
-                names = set(z.namelist())
-                if PROJECT_SETTINGS not in names or MODEL_SETTINGS not in names:
-                    raise ProjectError(f"{self.path.name} is not a Bambu Studio or Snapmaker Orca project "
-                                       f"(no {PROJECT_SETTINGS} or {MODEL_SETTINGS})")
-                self._print_raw = z.read(PROJECT_SETTINGS)
-                self._model_raw = z.read(MODEL_SETTINGS)
-        except zipfile.BadZipFile as e:
-            raise ProjectError(f"{self.path.name} is not a .3mf (zip) file: {e}") from e
-        self.print_settings: dict = json.loads(self._print_raw)
-        self._model_xml = self._model_raw.decode("utf-8")
-        self.objects, self.plates = _parse_model(self._model_xml)
-        self._slicer = None
+            self.print_settings: dict = json.loads(self._print_raw)
+        except (ValueError, RecursionError) as e:   # bad JSON, bytes that aren't text, nesting without end
+            raise ProjectError(f"{name}: {PROJECT_SETTINGS} can't be read ({_brief(e)})") from e
+        if not isinstance(self.print_settings, dict):
+            raise ProjectError(f"{name}: {PROJECT_SETTINGS} holds a {type(self.print_settings).__name__}, "
+                               "not settings by name")
+        try:
+            self._model_xml = self._model_raw.decode("utf-8")
+        except UnicodeDecodeError as e:
+            raise ProjectError(f"{name}: {MODEL_SETTINGS} is not UTF-8 text ({_brief(e)})") from e
+        try:
+            self.objects, self.plates = _parse_model(self._model_xml)
+        except ProjectError as e:
+            raise ProjectError(f"{name}: {e}") from e
 
     def _source(self):
-        return io.BytesIO(self._data) if self._data is not None else self.path
+        return io.BytesIO(self._data)
 
     def source_bytes(self) -> bytes:
-        """The project file as loaded (the snapshot, or the file as it is now)."""
-        return self._data if self._data is not None else self.path.read_bytes()
+        """The project file as it was read."""
+        return self._data
 
     # ---- reading -------------------------------------------------------------
 
@@ -127,24 +147,35 @@ class Project:
     @property
     def application(self) -> str | None:
         """The program that saved the file, as its 3D model says ("Snapmaker_Orca-2.4.0")."""
-        from . import slicers
-        return slicers.application(self._data, None if self._data is not None else self.path)
+        if self._application is None:
+            from . import slicers
+            self._application = (slicers.application(self._data),)
+        return self._application[0]
 
     @property
     def slicer(self):
-        """The slicer this project is sliced with (slicers.BAMBU or slicers.SNAPMAKER)."""
-        if self._slicer is None:
-            from . import slicers
-            self._slicer = slicers.for_project(self.print_settings, self.application)
-        return self._slicer
+        """The slicer this project is sliced with (slicers.BAMBU or slicers.SNAPMAKER).
+
+        Decided again when either slicer is installed, updated or removed while the app runs:
+        which one has the project's printer may have changed."""
+        from . import slicers
+        stamp = tuple(s.stamp() for s in slicers.ALL)
+        if self._slicer is None or self._slicer[0] != stamp:
+            self._slicer = (stamp, slicers.for_project(self.print_settings, self.application))
+        return self._slicer[1]
 
     @property
     def presets(self):
-        """System presets this project is based on (empty if they can't be found)."""
-        if self._presets is None:
+        """System presets this project is based on (empty if they can't be found), as the
+        installed slicer has them now."""
+        if self._given_presets is not None:
+            return self._given_presets
+        slicer = self.slicer
+        stamp = (slicer.id, slicer.stamp())
+        if self._presets is None or self._presets[0] != stamp:
             from .presets import SystemPresets
-            self._presets = SystemPresets(self.print_settings, self.slicer)
-        return self._presets
+            self._presets = (stamp, SystemPresets(self.print_settings, slicer))
+        return self._presets[1]
 
     def is_system_default(self, key: str, value) -> bool | None:
         default = self.presets.process_default(key)
@@ -188,62 +219,90 @@ class Project:
                 return (", ".join(sorted(part_vals)), "part")
             if key in obj.overrides:
                 return (obj.overrides[key], "object")
-        return (self.print_settings.get(key), "print-wide")
+        return (self.used(key), "print-wide")
 
     def used(self, key: str):
         """The print-wide value the slicer slices with.
 
         For Bambu Studio that is the file's value. A re-basing slicer (Snapmaker Orca)
         takes the installed preset's value for every setting the file doesn't list as
-        its own change, so there the file's value can differ from what is sliced."""
-        return self.print_settings.get(key)
+        its own change, so there the file's value can differ from what is sliced
+        (rebase.Rebased; the file's value stands where the preset isn't installed).
+        Lists can differ from the file's in length alone: compare through active()."""
+        if not self.slicer.rebases:
+            return self.print_settings.get(key)
+        return self._rebased().value(key)
+
+    def _rebased(self):
+        from . import rebase
+        slicer = self.slicer
+        stamp = slicer.stamp()
+        if self._rebase is None or self._rebase[0] != stamp:
+            self._rebase = (stamp, rebase.Rebased(self.print_settings, slicer))
+        return self._rebase[1]
 
     def variants(self) -> list[str]:
         """The extruder variants per-variant lists have one entry for (Bambu P2S: Standard, High Flow,
         E3D High Flow; Snapmaker U1: standard, high_flow)."""
-        ps = self.print_settings
-        return list(ps.get("print_extruder_variant") or ps.get("printer_flow_support")
-                    or ps.get("process_flow_support") or [])
+        found = self.used("print_extruder_variant") or self.used("printer_flow_support") or self.used("process_flow_support")
+        return list(found) if isinstance(found, list) else []
 
     def variant_index(self) -> int:
         """Which entry of a per-extruder-variant list applies."""
-        ps = self.print_settings
         variants = self.variants()
-        if ps.get("print_extruder_variant"):
-            want = f"{(ps.get('extruder_type') or ['Direct Drive'])[0]} {(ps.get('nozzle_volume_type') or ['Standard'])[0]}"
+        if self.used("print_extruder_variant"):
+            want = f"{(self.used('extruder_type') or ['Direct Drive'])[0]} {(self.used('nozzle_volume_type') or ['Standard'])[0]}"
         else:
-            nv = ps.get("nozzle_volume_type") or ["standard"]
+            nv = self.used("nozzle_volume_type") or ["standard"]
             want = nv[0] if isinstance(nv, list) else nv
         return variants.index(want) if want in variants else 0
 
-    def active(self, value):
-        """The value that applies to this printer: one entry of a per-variant list, else the value itself."""
+    def active(self, value, key: str | None = None):
+        """The value that applies to this printer: one entry of a per-variant list, else the value itself.
+
+        Give the setting's key when there is one. A filament setting's list can hold one entry
+        per filament slot (every U1 project's does), and with as many filaments as extruder
+        variants its length alone reads as "one per variant": ["15", "30"] for two filaments
+        came out as 15 for the whole project."""
         if not isinstance(value, list):
             return value
         n = len(self.variants())
-        if n > 1 and len(value) == n:
+        if n > 1 and len(value) == n and not self._one_per_slot(value, key):
             return value[self.variant_index()]
         return value[0] if len(set(map(str, value))) == 1 else value
 
+    def _one_per_slot(self, value: list, key: str | None) -> bool:
+        """Whether this list is a filament setting's with one entry per filament slot."""
+        slots = self.print_settings.get("filament_settings_id")
+        if key is None or not isinstance(slots, list) or len(slots) < 2 or len(value) != len(slots):
+            return False
+        return key.startswith("filament_") or self.presets.group(key) == "filament"
+
+    def _slot(self, obj: Obj) -> int:
+        """The object's filament slot, counted from 0 (the first when it names none)."""
+        return max(int(obj.extruder or "1"), 1) - 1
+
     def filament_value(self, key: str, obj: Obj):
         """A filament setting's value for the object's filament slot and the active variant."""
-        value = self.print_settings.get(key)
+        value = self.used(key)
         names = self.print_settings.get("filament_settings_id") or []
         if not isinstance(value, list) or not names:
             return value
-        slot = int(obj.extruder or "1") - 1
+        slot = self._slot(obj)
         nvar = len(self.variants()) or 1
-        if len(value) == len(names) * nvar:
-            return value[slot * nvar + self.variant_index()]
-        if len(value) == len(names):
-            return value[slot]
+        if slot < len(names):   # a slot the project doesn't have (a damaged file) has no value of its own
+            if len(value) == len(names) * nvar:
+                return value[slot * nvar + self.variant_index()]
+            if len(value) == len(names):
+                return value[slot]
         return self.active(value)
 
     def filament_for(self, obj: Obj) -> dict:
         """Filament preset name and max volumetric speed for the object's extruder slot."""
-        slot = int(obj.extruder or "1") - 1
+        slot = self._slot(obj)
         names = self.print_settings.get("filament_settings_id") or []
-        flows = self.print_settings.get("filament_max_volumetric_speed") or []
+        flows = self.used("filament_max_volumetric_speed")
+        flows = flows if isinstance(flows, list) else []
         nvar = len(self.variants()) or 1
         idx = slot * nvar + self.variant_index() if names and len(flows) == len(names) * nvar else slot
         return {
@@ -255,6 +314,8 @@ class Project:
     def modified_vs_system(self) -> dict[str, list[str]]:
         """Keys the project changed from the system presets, as Bambu Studio records them."""
         raw = self.print_settings.get("different_settings_to_system") or []
+        if not isinstance(raw, list) or not all(isinstance(x, str) for x in raw):
+            return {}   # not the list of texts the slicers write: nothing to tell
         if not raw:
             return {}
         groups = {"process": raw[0]}
@@ -270,6 +331,7 @@ class Project:
         """The project with changes applied, as .3mf bytes. Deterministic for equal input."""
         cfg = None
         xml = self._model_xml
+        edits: dict[tuple, str | None] = {}   # (object, part, key) -> the value it must end with (None: gone)
         self.notes = []
         for ch in changes:
             if ch.object_id is None:
@@ -283,24 +345,34 @@ class Project:
                     raise ProjectError(f"part overrides can only be removed ({ch.key} on part {ch.part_id})")
                 self.object(ch.object_id)
                 xml = _remove_part_setting(xml, ch.object_id, ch.part_id, ch.key)
+                edits[(ch.object_id, ch.part_id, ch.key)] = None
             elif ch.key == BASE_FILAMENT:
                 self._check_base_filament(ch)
                 xml = _set_object_extruder(xml, ch.object_id, str(ch.value))
+                edits[(ch.object_id, None, "extruder")] = str(ch.value)
             else:
                 self.object(ch.object_id)  # raises for an unknown id
                 xml = _set_object_setting(xml, ch.object_id, ch.key, ch.value)
+                edits[(ch.object_id, None, ch.key)] = ch.value
+        if edits:
+            _check_edits(self._model_xml, xml, edits)
         replaced = {}
         if cfg is not None:
-            replaced[PROJECT_SETTINGS] = (json.dumps(cfg, indent=4, ensure_ascii=False) + "\n").encode("utf-8")
+            replaced[PROJECT_SETTINGS] = _settings_bytes(cfg)
         if xml != self._model_xml:
             replaced[MODEL_SETTINGS] = xml.encode("utf-8")
         buf = io.BytesIO()
-        with zipfile.ZipFile(self._source()) as zin, zipfile.ZipFile(buf, "w") as zout:
-            for info in zin.infolist():
-                data = replaced.get(info.filename)
-                if data is None:
-                    data = zin.read(info.filename)
-                zout.writestr(info, data)
+        try:
+            with zipfile.ZipFile(self._source()) as zin, zipfile.ZipFile(buf, "w") as zout:
+                if zin.comment:
+                    zout.comment = zin.comment
+                for info in zin.infolist():
+                    data = replaced.get(info.filename)
+                    if data is None:
+                        data = zin.read(info)  # this entry, not "the entry of this name": two can share one
+                    zout.writestr(info, data)
+        except UNREADABLE as e:
+            raise ProjectError(f"{self.path.name} is damaged: {info.filename} can't be copied ({_brief(e)})") from e
         return buf.getvalue()
 
     def _check_base_filament(self, ch: Change) -> None:
@@ -313,21 +385,75 @@ class Project:
 
     def save(self, dest: str | os.PathLike, changes: list[Change], overwrite: bool = False) -> Path:
         dest = Path(dest)
-        if dest.exists() and dest.resolve() == self.path.resolve():
-            raise ProjectError("refusing to overwrite the source project; pick another file name")
+        refuse_source(dest, self.path)
         if dest.exists() and not overwrite:
             raise ProjectError(f"{dest} already exists")
         return write_bytes_atomic(dest, self.build(changes))
 
 
+def refuse_source(dest: Path, source: Path) -> None:
+    """Never write over the project itself, under whatever name: on a volume that ignores case
+    or Unicode form (macOS), Lid.3mf and lid.3mf, or two spellings of an accented name, are one
+    file, and comparing the paths as text let a variant replace its own source."""
+    if paths.same_file(dest, source):
+        raise ProjectError("refusing to overwrite the source project; pick another file name")
+
+
 def write_bytes_atomic(dest: Path, data: bytes) -> Path:
-    tmp = dest.with_name(dest.name + ".tmp")
-    tmp.write_bytes(data)
-    os.replace(tmp, dest)
+    """Write through a temporary file of this call's own beside dest, then replace dest in one step."""
+    tmp = dest.with_name(f".{dest.name}.{os.getpid()}-{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        with open(tmp, "xb") as f:
+            f.write(data)
+        os.replace(tmp, dest)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
     return dest
 
 
 # ---- helpers -----------------------------------------------------------------
+
+
+def _brief(e: Exception) -> str:
+    return str(e).splitlines()[0][:200] if str(e) else type(e).__name__
+
+
+def _read_configs(data: bytes, name: str) -> tuple[bytes, bytes]:
+    """The two settings files of a project, or ProjectError saying what is wrong with it."""
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            out = []
+            for entry in (PROJECT_SETTINGS, MODEL_SETTINGS):
+                found = [i for i in z.infolist() if i.filename == entry]
+                if not found:
+                    raise ProjectError(f"{name} is not a Bambu Studio or Snapmaker Orca project "
+                                       f"(no {PROJECT_SETTINGS} or {MODEL_SETTINGS})")
+                if len(found) > 1:
+                    # this app would read the last, a slicer maybe another: nothing measured would mean anything
+                    raise ProjectError(f"{name} holds {entry} {len(found)} times; a project has one")
+                if found[0].file_size > MAX_CONFIG_BYTES:
+                    raise ProjectError(f"{name}: {entry} unpacks to {found[0].file_size:,} bytes, "
+                                       "too large to be a settings file")
+                out.append(z.read(found[0]))
+            return out[0], out[1]
+    except zipfile.BadZipFile as e:
+        raise ProjectError(f"{name} is not a .3mf (zip) file: {e}") from e
+    except UNREADABLE as e:
+        raise ProjectError(f"{name} is damaged: its settings can't be unpacked ({_brief(e)})") from e
+
+
+def _settings_bytes(cfg: dict) -> bytes:
+    """project_settings.config as the slicers write it."""
+    text = json.dumps(cfg, indent=4, ensure_ascii=False) + "\n"
+    try:
+        return text.encode("utf-8")
+    except UnicodeEncodeError:
+        # Half a character (a lone "\ud83d" in the file) has no UTF-8 form: back to the escape it came as
+        return re.sub("[\ud800-\udfff]", lambda m: "\\u%04x" % ord(m.group()), text).encode("utf-8")
 
 
 def _metadata(elem) -> dict[str, str]:
@@ -335,7 +461,10 @@ def _metadata(elem) -> dict[str, str]:
 
 
 def _parse_model(xml: str) -> tuple[list[Obj], list[Plate]]:
-    root = ET.fromstring(xml)
+    try:
+        root = ET.fromstring(xml)
+    except ET.ParseError as e:
+        raise ProjectError(f"{MODEL_SETTINGS} is not well-formed XML ({e})") from e
     objects = []
     for o in root.findall("object"):
         md = _metadata(o)
@@ -344,7 +473,10 @@ def _parse_model(xml: str) -> tuple[list[Obj], list[Plate]]:
             pmd = _metadata(p)
             parts.append(Part(p.get("id", ""), pmd.get("name", ""),
                               {k: v for k, v in pmd.items() if k not in DESCRIPTIVE_KEYS}))
-        objects.append(Obj(o.get("id", ""), md.get("name", ""), md.get("extruder"),
+        extruder = md.get("extruder")
+        if extruder is not None and not re.fullmatch(r"\d{1,6}", extruder):
+            raise ProjectError(f"object {o.get('id', '')} names filament {extruder!r}, which is not a number")
+        objects.append(Obj(o.get("id", ""), md.get("name", ""), extruder,
                            {k: v for k, v in md.items() if k not in DESCRIPTIVE_KEYS}, parts))
     plates = []
     for pl in root.findall("plate"):
@@ -354,9 +486,54 @@ def _parse_model(xml: str) -> tuple[list[Obj], list[Plate]]:
             imd = _metadata(mi)
             if "object_id" in imd:
                 ids.append(imd["object_id"])
-        plates.append(Plate(int(md.get("plater_id", len(plates) + 1)), md.get("plater_name", ""), ids,
+        number = md.get("plater_id", str(len(plates) + 1))
+        if not re.fullmatch(r"\d{1,6}", number):
+            raise ProjectError(f"a plate is numbered {number!r}, which is not a number")
+        plates.append(Plate(int(number), md.get("plater_name", ""), ids,
                             {k: v for k, v in md.items() if k not in PLATE_BOOKKEEPING}))
     return objects, plates
+
+
+def _shape(elem) -> tuple:
+    """An element with its <metadata> children in no particular order (the slicers read them by key)."""
+    meta = sorted((tuple(sorted(c.attrib.items())) for c in elem if c.tag == "metadata"))
+    return (elem.tag, tuple(sorted(elem.attrib.items())), (elem.text or "").strip(), tuple(meta),
+            tuple(_shape(c) for c in elem if c.tag != "metadata"))
+
+
+def _check_edits(before: str, after: str, edits: dict[tuple, str | None]) -> None:
+    """Make sure the edited model_settings.config reads back as the original plus exactly these edits.
+
+    The edits are made in the text, so that everything else stays byte for byte, and they find
+    their place by the form the slicers write. A file written another way (attributes in another
+    order or in single quotes, a commented-out copy of an object, two objects with one id) can
+    send an edit to the wrong place or nowhere; the XML parser, which reads the file as a slicer
+    does, would then disagree with what was meant. Such a file is refused, never mis-edited."""
+    expected = ET.fromstring(before)
+    for (object_id, part_id, key), value in edits.items():
+        objs = [o for o in expected.findall("object") if o.get("id") == object_id]
+        if len(objs) != 1:
+            raise ProjectError(f"{len(objs)} objects have id {object_id} in {MODEL_SETTINGS}: "
+                               "can't tell which one to change")
+        target = objs[0]
+        if part_id is not None:
+            parts = [p for p in target.findall("part") if p.get("id") == part_id]
+            if len(parts) != 1:
+                raise ProjectError(f"{len(parts)} parts have id {part_id} in object {object_id}: "
+                                   "can't tell which one to change")
+            target = parts[0]
+        for m in [m for m in target.findall("metadata") if m.get("key") == key]:
+            target.remove(m)
+        if value is not None:
+            ET.SubElement(target, "metadata", {"key": key, "value": value})
+    try:
+        got = ET.fromstring(after)
+    except ET.ParseError as e:
+        raise ProjectError(f"the edit left {MODEL_SETTINGS} unreadable ({e}); nothing was written") from e
+    if _shape(got) != _shape(expected):
+        keys = ", ".join(sorted({k for _, _, k in edits}))
+        raise ProjectError(f"{MODEL_SETTINGS} is written in a form this tool can't edit safely "
+                           f"(changing {keys} would not read back as intended); nothing was written")
 
 
 def _as_list(v) -> list[str]:
@@ -376,7 +553,11 @@ def _set_print_wide(cfg: dict, key: str, value, presets, notes: list[str]) -> No
     cfg[key] = new
     # Keep the slicer's own record of which process settings differ from the system preset.
     diff = cfg.get("different_settings_to_system")
-    if not isinstance(diff, list) or not diff or old == new:
+    slicer = getattr(presets, "slicer", None)
+    rebases = slicer is not None and slicer.rebases
+    # A slicer that re-bases slices the file's value only if this record lists the setting: asking
+    # for the value the file already holds is then a real change when the record doesn't list it
+    if not isinstance(diff, list) or not diff or not all(isinstance(d, str) for d in diff) or (old == new and not rebases):
         return
     group = presets.group(key) if presets is not None else None
 
@@ -389,7 +570,6 @@ def _set_print_wide(cfg: dict, key: str, value, presets, notes: list[str]) -> No
         diff[i] = ";".join(sorted(keys))
 
     names = cfg.get("filament_settings_id") or []
-    slicer = getattr(presets, "slicer", None)
     if group == "process" and getattr(presets, "found", True):
         record(0, not _same_values(new, presets.process_default(key), key))
     elif group == "filament" and isinstance(new, list) and names and len(diff) == len(names) + 2:
@@ -399,7 +579,9 @@ def _set_print_wide(cfg: dict, key: str, value, presets, notes: list[str]) -> No
             system = presets.filament_default(slot, key)
             if system is not None:
                 record(slot + 1, not _same_values(new[slot * per:(slot + 1) * per], system, key))
-    elif slicer is not None and slicer.rebases and (
+    elif old == new:
+        return   # nothing asked to change, and nothing this record could say about it
+    elif rebases and (
             (group == "printer" and getattr(presets, "printer", None)) or
             (group == "filament" and any(getattr(presets, "filaments", []) or []))):
         # The slicer brings every unlisted setting of a system preset back to the preset's value:
@@ -436,6 +618,9 @@ def _same_values(a, b, key: str) -> bool:
 
 _OBJECT_RE = r'(<object id="{id}">)(.*?)(</object>)'
 _META_ELEM = re.compile(r'([ \t]*)<metadata key="([^"]+)" value="[^"]*"\s*/>')
+_KEY = re.compile(r"[A-Za-z0-9_]+\Z")   # what a setting's name is made of: it goes into the XML as it is
+# In an attribute a tab or a line break written as itself is read back as a space
+_ATTR = {'"': "&quot;", "\t": "&#9;", "\n": "&#10;", "\r": "&#13;"}
 
 
 def _part_blocks(xml: str, object_id: str) -> list[str]:
@@ -466,6 +651,10 @@ def _set_object_setting(xml: str, object_id: str, key: str, value: str | None) -
     """
     if key in DESCRIPTIVE_KEYS:
         raise ProjectError(f"{key!r} is object metadata, not a setting")
+    if not _KEY.match(key):
+        raise ProjectError(f"{key!r} is not a setting's name")
+    if value is not None and not isinstance(value, str):
+        raise ProjectError(f"{key}: a per-object value is one text (\"80%,nil,nil\" for a list), not {value!r}")
     m = re.search(_OBJECT_RE.format(id=re.escape(object_id)), xml, flags=re.S)
     if not m:
         raise ProjectError(f"object {object_id} not found in {MODEL_SETTINGS}")
@@ -481,7 +670,7 @@ def _set_object_setting(xml: str, object_id: str, key: str, value: str | None) -
                 b += 1  # the whole line goes
             head = head[:a] + head[b:]
     else:
-        elem = f'<metadata key="{key}" value="{escape(value, {chr(34): "&quot;"})}"/>'
+        elem = f'<metadata key="{key}" value="{escape(value, _ATTR)}"/>'
         if existing:
             e = existing[0]
             head = head[:e.start(2) - len('<metadata key="')] + elem + head[e.end():]

@@ -126,6 +126,26 @@ class TagsTest(unittest.TestCase):
         self.assertEqual([why for _, why in plan], ["Bambu Studio 02.08.02.61"])
 
 
+class VersionWithAMovedProgram(unittest.TestCase):
+    """Slices are filed per version: a program or presets pointed elsewhere need their version said."""
+
+    def test_the_apps_version_does_not_speak_for_another_program(self):
+        clean = {k: v for k, v in os.environ.items() if not k.startswith(("BAMBU_STUDIO_", "SNAPMAKER_ORCA_"))}
+        with mock.patch.dict(os.environ, {**clean, "BAMBU_STUDIO_CLI": "/opt/other/bambu-studio"}, clear=True):
+            self.assertEqual(slicers.BAMBU.needs_version(), "BAMBU_STUDIO_CLI")
+            self.assertIsNone(slicers.BAMBU.tag())
+            self.assertIn("set BAMBU_STUDIO_VERSION too", slicers.BAMBU.setup_hint())
+            with self.assertRaises(slicing.SliceError) as e:
+                slicing.studio_version(slicers.BAMBU)
+            self.assertIn("BAMBU_STUDIO_VERSION", str(e.exception))
+            os.environ["BAMBU_STUDIO_VERSION"] = "02.08.02.61"
+            self.assertEqual(slicers.BAMBU.tag(), "02.08.02.61")
+        # presets decide a re-based slice, so they count for Snapmaker Orca; Bambu Studio slices the file as it is
+        with mock.patch.dict(os.environ, {**clean, "SNAPMAKER_ORCA_PROFILES": "/x", "BAMBU_STUDIO_PROFILES": "/y"}, clear=True):
+            self.assertEqual(slicers.SNAPMAKER.needs_version(), "SNAPMAKER_ORCA_PROFILES")
+            self.assertIsNone(slicers.BAMBU.needs_version())
+
+
 class MeasuredTest(unittest.TestCase):
     def test_numbers_from_the_end_of_an_orca_gcode(self):
         with tempfile.TemporaryDirectory() as d:

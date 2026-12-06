@@ -17,7 +17,11 @@ owl by 0.16 g and 15 s. So every real slice of the same bytes is kept as a
 sample, and a result carries the spread of its samples.
 
 A slice of a large painted model takes minutes and gigabytes of memory, so only
-one runs at a time on this machine (a lock file in the cache folder).
+one runs at a time on this machine: a lock file in the system's temporary
+folder, shared by the app, the command line and the tests whatever cache each
+of them uses. A process takes its turn before it looks in the cache for good,
+slices and puts the result in place, so two that want the same bytes slice them
+once.
 """
 
 from __future__ import annotations
@@ -29,15 +33,18 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
+import threading
 import time
+import uuid
 import zipfile
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import paths, slicers
+from . import paths, slicers, stores
 
 CACHE = paths.cache_dir()
 
@@ -81,6 +88,7 @@ class SliceResult:
     # presets a re-basing slicer couldn't be given because they aren't installed ("process X"):
     # the slice then uses the file's own values for that kind of setting, unlike the slicer's window
     rebase_missing: list[str] = field(default_factory=list)
+    noise_g: float | None = None  # max - min of grams over samples; None with one sample
 
     @property
     def support_s(self) -> float:
@@ -100,8 +108,20 @@ class SliceResult:
             return 0.5
         return max(3 * self.noise_s, 0.002 * self.total_s)
 
-    def same_as(self, other: "SliceResult", tol_s: float | None = None, tol_g: float = 0.005) -> bool:
+    @property
+    def tolerance_g(self) -> float:
+        """Weight differences up to this are indistinguishable from repeat-slice noise.
+
+        Bambu Studio's repeats weigh the same, so this is the 0.005 g of its rounding. Snapmaker
+        Orca's tree supports move the weight too (a painted owl: 441.70 to 442.02 g over four
+        slices of the same file), and a setting must not be credited with that."""
+        if not self.noise_g:
+            return 0.005
+        return max(3 * self.noise_g, 0.005)
+
+    def same_as(self, other: "SliceResult", tol_s: float | None = None, tol_g: float | None = None) -> bool:
         tol = max(self.tolerance_s, other.tolerance_s) if tol_s is None else tol_s
+        tol_g = max(self.tolerance_g, other.tolerance_g) if tol_g is None else tol_g
         if abs(self.total_s - other.total_s) > tol or abs(self.grams - other.grams) > tol_g:
             return False
         keys = set(self.feature_s) | set(other.feature_s)
@@ -162,8 +182,10 @@ def _sample(measured: dict, wall_s: float) -> dict:
 
 
 def _from_measured(m: dict, plate: int, sha: str, wall_s: float, cached: bool, folder: Path,
-                   samples: list[dict], version: str | None = None) -> SliceResult:
+                   samples: list[dict], version: str | None = None,
+                   rebase_missing: list[str] | None = None) -> SliceResult:
     totals = [x["total_s"] for x in samples]
+    grams = [x["grams"] for x in samples if isinstance(x.get("grams"), (int, float))]
     return SliceResult(
         plate=plate, total_s=m["total_s"], model_s=m["model_s"], grams=m["grams"],
         feature_s=dict(m["feature_s"]), objects=list(m.get("objects") or []), sha256=sha, wall_s=wall_s,
@@ -171,6 +193,8 @@ def _from_measured(m: dict, plate: int, sha: str, wall_s: float, cached: bool, f
         noise_s=(max(totals) - min(totals)) if len(totals) > 1 else None,
         filament_g={int(k): float(v) for k, v in (m.get("filament_g") or {}).items()},
         version=version, tool_changes=m.get("tool_changes"), layers=m.get("layers"),
+        rebase_missing=list(rebase_missing or []),
+        noise_g=(max(grams) - min(grams)) if len(grams) > 1 and len(grams) == len(samples) else None,
     )
 
 
@@ -183,12 +207,31 @@ def version_of_folder(folder: str | os.PathLike | None) -> str | None:
     return m.group(1) if m else None
 
 
+META = "meta.json"
+USED = "used"   # touched each time the cache answers with this folder (see _created)
+
+
+def _read_meta(folder: Path) -> dict:
+    """A cache folder's record; {} when it has none or it can't be read (a write cut short by a
+    full disk or a kill): the folder then counts as not sliced, never as an error."""
+    try:
+        meta = json.loads((folder / META).read_text())
+    except (OSError, ValueError):
+        return {}
+    return meta if isinstance(meta, dict) else {}
+
+
+def _write_meta(folder: Path, meta: dict) -> None:
+    """Replace the folder's record in one step: a reader sees the old one or the new one."""
+    stores.write_json(folder / META, meta, indent=None)
+
+
 def _measured_of_folder(folder: Path, plate: int, meta: dict) -> dict | None:
-    if meta.get("measured"):
+    if isinstance(meta.get("measured"), dict):
         return meta["measured"]
     try:
         return measured_from_result(json.loads((folder / "result.json").read_text()), plate)
-    except (OSError, ValueError, SliceError):
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, SliceError):
         return None
 
 
@@ -197,10 +240,7 @@ def folder_complete(folder: str | os.PathLike | None) -> bool:
     if not folder:
         return False
     folder = Path(folder)
-    try:
-        meta = json.loads((folder / "meta.json").read_text())
-    except (OSError, ValueError):
-        return False
+    meta = _read_meta(folder)
     return bool(meta.get("samples")) and (bool(meta.get("measured")) or (folder / "result.json").exists())
 
 
@@ -211,27 +251,26 @@ def load_result(folder: str | os.PathLike, plate: int) -> SliceResult | None:
     folder may be from another slicer version than the installed one.
     """
     folder = Path(folder)
-    try:
-        meta = json.loads((folder / "meta.json").read_text())
-    except (OSError, ValueError):
-        return None
+    meta = _read_meta(folder)
     samples = meta.get("samples") or []
     m = _measured_of_folder(folder, plate, meta)
     if not samples or m is None:
         return None
     return _from_measured(m, plate, meta.get("sha256", ""), samples[0]["wall_s"], True, folder, samples,
-                          meta.get("version") or version_of_folder(folder))
+                          meta.get("version") or version_of_folder(folder), meta.get("rebase_missing"))
 
 
 # ---- running the command line ------------------------------------------------------------
 
 _running: set[subprocess.Popen] = set()
+_stopped: set[subprocess.Popen] = set()   # those this app asked to stop, as opposed to those that died
 
 
 def stop_all() -> int:
     """Stop slices in progress (the app is quitting). Returns how many were stopped."""
     procs = list(_running)
     for p in procs:
+        _stopped.add(p)
         p.terminate()
     for p in procs:
         try:
@@ -241,12 +280,26 @@ def stop_all() -> int:
     return len(procs)
 
 
+def _ended_by_signal(slicer: slicers.Slicer, plate: int, proc: subprocess.CompletedProcess, asked: bool) -> str:
+    """What to say of a slicer that a signal ended: stopped when this app sent it, crashed otherwise
+    (a malformed value in the file made Snapmaker Orca abort, and that read "was stopped")."""
+    if asked:
+        return f"slicing plate {plate} was stopped"
+    try:
+        name = signal.Signals(-proc.returncode).name
+    except ValueError:
+        name = str(-proc.returncode)
+    tail = _tail(proc)
+    return f"{slicer.name} crashed while slicing plate {plate} (signal {name})" + (f": {tail}" if tail else "")
+
+
 LOCK = Path(tempfile.gettempdir()) / "slicer-optimizer-slicing.lock"
 
 
 @contextmanager
 def _one_at_a_time():
-    """One slice at a time on this machine (the app, the command line and the tests each wait)."""
+    """One slice at a time on this machine (the app, the command line and the tests each wait).
+    Not to be taken twice by one thread: the second wait would never end."""
     fd = os.open(LOCK, os.O_RDWR | os.O_CREAT, 0o644)
     try:
         while not paths.try_lock(fd):
@@ -266,9 +319,19 @@ def _datadir(slicer: slicers.Slicer) -> Path:
 def _settings_of(data: bytes) -> dict:
     try:
         with zipfile.ZipFile(io.BytesIO(data)) as z:
-            return json.loads(z.read("Metadata/project_settings.config"))
-    except (KeyError, ValueError, zipfile.BadZipFile):
+            settings = json.loads(z.read("Metadata/project_settings.config"))
+    except (KeyError, ValueError, RecursionError, *slicers.UNREADABLE):
         return {}
+    return settings if isinstance(settings, dict) else {}
+
+
+def _rebase_missing(data: bytes, slicer: slicers.Slicer) -> list[str]:
+    """What a slice of these bytes is not brought up to date with (rebase.sources), as things are
+    installed now; [] for a slicer that slices the file as it is."""
+    if not slicer.rebases:
+        return []
+    from . import rebase
+    return rebase.missing(_settings_of(data), slicer)
 
 
 def command(data: bytes, plate: int, work: Path, src: Path, slicer: slicers.Slicer) -> list[str]:
@@ -277,40 +340,54 @@ def command(data: bytes, plate: int, work: Path, src: Path, slicer: slicers.Slic
     if slicer is slicers.SNAPMAKER:
         from . import rebase
         cmd += ["--datadir", str(_datadir(slicer))]
-        cmd += rebase.arguments(_settings_of(data), slicer, builtin_defaults(slicer), work)
+        settings = _settings_of(data)
+        src_presets = rebase.sources(settings, slicer)
+        if src_presets["machine"] or src_presets["process"]:
+            defaults = builtin_defaults(slicer)
+            if not defaults:
+                # the re-base files would lack every setting no preset names, and the slice would
+                # be filed as an ordinary one
+                raise SliceError(f"{slicer.name} didn't give its built-in settings (exporting a bare model with it "
+                                 "failed), so the project can't be brought up to date as its window would")
+            cmd += rebase.arguments(settings, slicer, defaults, work)
     return cmd + ["--slice", str(plate), "--outputdir", str(work), str(src)]
 
 
 def _run_cli(data: bytes, plate: int, timeout: float,
              slicer: slicers.Slicer = slicers.BAMBU) -> tuple[Path, dict, str, float]:
-    """Slice in a fresh folder. Returns (folder, measured record, log, seconds)."""
+    """Slice in a fresh folder; the caller holds the one-at-a-time lock (the folder is made once
+    the turn has come, so its age is that of the slice and never of the wait).
+    Returns (folder, measured record, log, seconds)."""
     (CACHE / "slices").mkdir(parents=True, exist_ok=True)
     if not cli_path(slicer).exists():
         raise SliceError(f"{slicer.name} not found at {cli_path(slicer)}: {slicer.setup_hint()}")
+    slicers.forget_stamps()   # a slice takes its presets from the slicer as it is this moment, not a second ago
     work = Path(tempfile.mkdtemp(prefix="work-", dir=CACHE / "slices"))
     try:
         src = work / "input.3mf"
         src.write_bytes(data)
-        with _one_at_a_time():
-            t0 = time.monotonic()
-            popen = subprocess.Popen(command(data, plate, work, src, slicer),
-                                     cwd=work, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            _running.add(popen)
-            try:
-                out, err = popen.communicate(timeout=timeout)
-            except subprocess.TimeoutExpired as e:
-                popen.kill()
-                popen.communicate()
-                raise SliceError(f"slicing plate {plate} took longer than {timeout:.0f} s") from e
-            finally:
-                _running.discard(popen)
-            wall = time.monotonic() - t0
+        t0 = time.monotonic()
+        # errors="replace": a log line that isn't valid text must not fail a slice that worked
+        popen = subprocess.Popen(command(data, plate, work, src, slicer), cwd=work, stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, text=True, errors="replace")
+        _running.add(popen)
+        try:
+            out, err = popen.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired as e:
+            popen.kill()
+            popen.communicate()
+            raise SliceError(f"slicing plate {plate} took longer than {timeout:.0f} s") from e
+        finally:
+            _running.discard(popen)
+            asked = popen in _stopped
+            _stopped.discard(popen)
+        wall = time.monotonic() - t0
         proc = subprocess.CompletedProcess(popen.args, popen.returncode, out, err)
         log = (proc.stdout or "") + (proc.stderr or "")
         gcode = work / f"plate_{plate}.gcode"
         if slicer is slicers.BAMBU:
             if proc.returncode < 0 and not (work / "result.json").exists():
-                raise SliceError(f"slicing plate {plate} was stopped")
+                raise SliceError(_ended_by_signal(slicer, plate, proc, asked))
             rpath = work / "result.json"
             if not rpath.exists():
                 raise SliceError(f"Bambu Studio wrote no result (exit {proc.returncode}): {_tail(proc)}")
@@ -320,10 +397,14 @@ def _run_cli(data: bytes, plate: int, timeout: float,
             measured = measured_from_result(result, plate)
         else:
             if proc.returncode < 0:
-                raise SliceError(f"slicing plate {plate} was stopped")
+                raise SliceError(_ended_by_signal(slicer, plate, proc, asked))
             if proc.returncode != 0 or not gcode.exists():
                 raise SliceError(f"{slicer.name} failed on plate {plate} (exit {proc.returncode}): {_tail(proc)}")
             measured = measured_from_gcode(gcode)
+        if not gcode.exists():
+            # numbers without toolpaths: kept, the folder would answer every later request and fail each one
+            raise SliceError(f"{slicer.name} reported plate {plate} sliced but wrote no G-code "
+                             f"(exit {proc.returncode}): {_tail(proc)}")
         for f in work.glob("uptodate-*.json"):
             f.unlink()
         src.unlink()
@@ -331,6 +412,33 @@ def _run_cli(data: bytes, plate: int, timeout: float,
     except BaseException:
         shutil.rmtree(work, ignore_errors=True)
         raise
+
+
+def _held(folder: Path, plate: int, missing: list[str]) -> tuple[list[dict], dict] | None:
+    """A finished slice in this cache folder as (samples, measured record); None when there is
+    none, its record can't be read, or it was sliced with other presets missing than now (a preset
+    installed since would otherwise never be used for these bytes)."""
+    meta = _read_meta(folder)
+    samples = meta.get("samples")
+    if not isinstance(samples, list) or not samples:
+        return None
+    measured = _measured_of_folder(folder, plate, meta)
+    if measured is None or (meta.get("rebase_missing") or []) != missing:
+        return None
+    return samples, measured
+
+
+def _install(work: Path, folder: Path) -> None:
+    """Put a finished slice in its place in the cache. A folder already there (a slice asked for
+    again, or one that never finished) is moved aside and removed afterwards: the place is empty
+    for the time of two renames, and whoever reads the old files keeps them until done."""
+    old = None
+    if folder.exists():
+        old = folder.with_name(f"work-old-{uuid.uuid4().hex[:8]}")
+        os.replace(folder, old)
+    os.replace(work, folder)
+    if old is not None:
+        shutil.rmtree(old, ignore_errors=True)
 
 
 def slice_bytes(data: bytes, plate: int, *, use_cache: bool = True, repeats: int = 1,
@@ -344,39 +452,53 @@ def slice_bytes(data: bytes, plate: int, *, use_cache: bool = True, repeats: int
     sha = hashlib.sha256(data).hexdigest()
     version = studio_version(slicer)
     folder = CACHE / "slices" / f"{sha[:24]}-p{plate}-{version}"
-    meta_path = folder / "meta.json"
-    samples: list[dict] = []
-    meta: dict = {}
-    if folder.exists() and meta_path.exists():
-        meta = json.loads(meta_path.read_text())
-        samples = meta.get("samples", [])
-    cached = bool(samples) and use_cache and folder_complete(folder)
+    missing = _rebase_missing(data, slicer)
 
-    if not cached:
-        work, measured, log, wall = _run_cli(data, plate, timeout, slicer)
-        gcode = work / f"plate_{plate}.gcode"
-        if gcode.exists():
+    def result(measured: dict, samples: list[dict], wall: float, cached: bool) -> SliceResult:
+        return _from_measured(measured, plate, sha, round(wall, 2), cached, folder, samples, version, missing)
+
+    def record(measured: dict, samples: list[dict]) -> dict:
+        meta = {"sha256": sha, "plate": plate, "version": version, "slicer": slicer.id,
+                "created": time.time(), "samples": samples, "measured": measured}
+        if slicer.rebases:
+            meta["rebase_missing"] = missing
+        return meta
+
+    held = _held(folder, plate, missing) if use_cache else None
+    if held is not None and len(held[0]) >= repeats:
+        _mark_used(folder)   # nothing to slice: no waiting for a turn, and the record stays as it is
+        return result(held[1], held[0], held[0][0]["wall_s"], True)
+
+    with _one_at_a_time():
+        # Looked at again now that the turn is this process's: another one may have sliced these
+        # very bytes while this one waited (both would slice, and the second would replace the
+        # first's folder under whoever was reading it)
+        held = _held(folder, plate, missing)
+        cached = use_cache and held is not None
+        samples = list(held[0]) if held is not None else []
+        if cached:
+            measured = held[1]
+            first_wall = samples[0]["wall_s"]
+            _mark_used(folder)
+        else:
+            work, measured, log, wall = _run_cli(data, plate, timeout, slicer)
+            gcode = work / f"plate_{plate}.gcode"
             with open(gcode, "rb") as fi, gzip.open(work / f"plate_{plate}.gcode.gz", "wb", compresslevel=6) as fo:
                 shutil.copyfileobj(fi, fo)
             gcode.unlink()
-        (work / "cli.log").write_text(log)
-        samples.append(_sample(measured, wall))
-        if folder.exists():
-            shutil.rmtree(folder)
-        os.replace(work, folder)
-        first_wall = wall
-    else:
-        measured = _measured_of_folder(folder, plate, meta)
-        first_wall = samples[0]["wall_s"]
-
-    while len(samples) < repeats:
-        work, measured_n, _, wall = _run_cli(data, plate, timeout, slicer)
-        shutil.rmtree(work, ignore_errors=True)
-        samples.append(_sample(measured_n, wall))
-
-    meta_path.write_text(json.dumps({"sha256": sha, "plate": plate, "version": version, "slicer": slicer.id,
-                                     "created": time.time(), "samples": samples, "measured": measured}))
-    return _from_measured(measured, plate, sha, round(first_wall, 2), cached, folder, samples, version)
+            (work / "cli.log").write_text(log)
+            samples.append(_sample(measured, wall))
+            # The record goes in before the folder takes its place, and again after each repeat: a
+            # slice stopped during a repeat keeps what was measured (it used to be sliced twice again)
+            _write_meta(work, record(measured, samples))
+            _install(work, folder)
+            first_wall = wall
+        while len(samples) < repeats:
+            work, measured_n, _, wall = _run_cli(data, plate, timeout, slicer)
+            shutil.rmtree(work, ignore_errors=True)
+            samples.append(_sample(measured_n, wall))
+            _write_meta(folder, record(measured, samples))
+    return result(measured, samples, first_wall, cached)
 
 
 def slice_file(path: str | os.PathLike, plate: int, **kw) -> SliceResult:
@@ -398,25 +520,31 @@ def cleanup_work_dirs(max_age_s: float = 3600) -> int:
     return n
 
 
-def cache_size() -> tuple[int, int]:
-    root = CACHE / "slices"
-    if not root.exists():
-        return 0, 0
-    n = sum(1 for d in root.iterdir() if d.is_dir() and not d.name.startswith("work-"))
-    size = sum(f.stat().st_size for f in root.rglob("*") if f.is_file())
-    return n, size
-
-
 def _dir_size(d: Path) -> int:
     return sum(f.stat().st_size for f in d.rglob("*") if f.is_file())
 
 
-def _created(d: Path) -> float:
-    """When the slice was last written (meta.json's time; the folder's otherwise)."""
+def _mark_used(folder: Path) -> None:
+    """Note that the cache just answered with this folder, so pruning sees it as in use. A
+    file of its own: the record is written only by whoever slices, under the lock, so no
+    answer from the cache can undo a sample being added at the same moment."""
     try:
-        return float(json.loads((d / "meta.json").read_text())["created"])
-    except (OSError, ValueError, KeyError, TypeError):
-        return d.stat().st_mtime
+        (folder / USED).touch()
+    except OSError:
+        pass   # the folder is going away: whoever asked finds that out by itself
+
+
+def _created(d: Path) -> float:
+    """When the slice was last written or last answered a request (its record's time, or the
+    folder's when it has none)."""
+    try:
+        created = float(_read_meta(d)["created"])
+    except (KeyError, TypeError, ValueError):
+        created = d.stat().st_mtime
+    try:
+        return max(created, (d / USED).stat().st_mtime)
+    except OSError:
+        return created
 
 
 def cache_entries() -> list[dict]:
@@ -493,6 +621,12 @@ _BOX = "solid box\n" + "".join(
               ((0, 10, 0), (0, 0, 0), (0, 0, 10)), ((0, 10, 0), (0, 0, 10), (0, 10, 10))]) + "endsolid box\n"
 
 
+DEFAULTS_RETRY_S = 600   # how long a failed export of the built-in defaults stands before another try
+_defaults: dict[tuple, dict] = {}          # (slicer id, its stamp, cache folder) -> its built-in defaults
+_defaults_failed: dict[tuple, float] = {}  # (slicer id, version, cache folder) -> when the export last failed
+_defaults_lock = threading.Lock()
+
+
 def builtin_defaults(slicer: slicers.Slicer | None = None) -> dict:
     """The value the slicer gives each setting when no preset names it (its compiled-in defaults).
 
@@ -500,15 +634,44 @@ def builtin_defaults(slicer: slicers.Slicer | None = None) -> dict:
     PrintConfig.cpp. Its command line writes exactly those values when it
     exports a model without loading any preset. Read once per slicer version and
     cached (Bambu Studio's file name is unchanged from before 2.0). Empty if the
-    slicer isn't installed.
+    slicer isn't installed, or if the export failed: that is remembered for ten
+    minutes, not tried again for every setting looked up (five lookups started
+    the slicer five times). The result is shared between callers: read it,
+    don't change it.
     """
     slicer = slicer or slicers.BAMBU
+    quick = (slicer.id, slicer.stamp(), str(CACHE))
+    if quick in _defaults:
+        return _defaults[quick]
     if not cli_path(slicer).exists() or slicer.tag() is None:
         return {}
-    prefix = "builtin-defaults-" if slicer is slicers.BAMBU else f"builtin-defaults-{slicer.id}-"
-    path = CACHE / f"{prefix}{slicer.version()}.json"
-    if path.exists():
-        return json.loads(path.read_text())
+    version = slicer.version()
+    key = (slicer.id, version, str(CACHE))
+    with _defaults_lock:   # one thread exports; two at once shared a temp file and one of them lost it
+        if quick in _defaults:
+            return _defaults[quick]
+        prefix = "builtin-defaults-" if slicer is slicers.BAMBU else f"builtin-defaults-{slicer.id}-"
+        path = CACHE / f"{prefix}{version}.json"
+        try:
+            values = json.loads(path.read_text())
+        except (OSError, ValueError):
+            values = None
+        if not isinstance(values, dict) or not values:
+            if time.monotonic() - _defaults_failed.get(key, float("-inf")) < DEFAULTS_RETRY_S:
+                return {}
+            values = _export_defaults(slicer)
+            if not values:
+                _defaults_failed[key] = time.monotonic()
+                return {}
+            stores.write_json(path, values, indent=None)
+        if len(_defaults) > 16:
+            _defaults.clear()
+        _defaults[quick] = values
+        return values
+
+
+def _export_defaults(slicer: slicers.Slicer) -> dict:
+    """The settings of a bare model exported with no preset loaded; {} when that doesn't work."""
     CACHE.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix="defaults-", dir=CACHE))
     try:
@@ -516,14 +679,10 @@ def builtin_defaults(slicer: slicers.Slicer | None = None) -> dict:
         extra = ["--datadir", str(_datadir(slicer))] if slicer is slicers.SNAPMAKER else []
         subprocess.run([str(cli_path(slicer)), *extra, "--outputdir", str(work), "--export-3mf", "bare.3mf",
                         str(work / "box.stl")], cwd=work, capture_output=True, timeout=300)
-        out = work / "bare.3mf"
-        if not out.exists():
-            return {}
-        with zipfile.ZipFile(out) as z:
+        with zipfile.ZipFile(work / "bare.3mf") as z:
             values = json.loads(z.read("Metadata/project_settings.config"))
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(values))
-        tmp.replace(path)
-        return values
+        return values if isinstance(values, dict) else {}
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError, *slicers.UNREADABLE):
+        return {}
     finally:
         shutil.rmtree(work, ignore_errors=True)

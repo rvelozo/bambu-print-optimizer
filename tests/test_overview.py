@@ -32,6 +32,21 @@ class Values(unittest.TestCase):
         self.assertEqual(v["quality"]["is"], "worse")  # −10 points
 
 
+class WhatThePageGets(unittest.TestCase):
+    def test_filament_colors_are_hex_colors_or_nothing(self):
+        from .fixtures import PRINT_SETTINGS, make_project
+        settings = dict(PRINT_SETTINGS, filament_colour=['#FFFFFF" onmouseover="alert(1)', "#00AE42"])
+        with tempfile.TemporaryDirectory() as d:
+            c = overview.characteristics(Project(make_project(Path(d) / "p.3mf", settings)), 1)
+            ok = overview.characteristics(Project(make_project(Path(d) / "q.3mf", dict(settings, filament_colour=["#00AE42"]))), 1)
+        self.assertEqual([f["colour"] for f in c["filaments"]], [None])   # the plate prints with filament 1
+        self.assertEqual([f["colour"] for f in ok["filaments"]], ["#00AE42"])
+
+    def test_the_goal_people_read_is_strength(self):
+        from slicer_optimizer import search
+        self.assertEqual(search.GOALS["stiffness"]["label"], "Strength (flat-part proxy)")   # the key stays
+
+
 @unittest.skipUnless(HAVE_PROFILES, "needs Bambu Studio's profiles")
 class Presets(unittest.TestCase):
     def test_a_preset_inherits_within_its_vendor(self):

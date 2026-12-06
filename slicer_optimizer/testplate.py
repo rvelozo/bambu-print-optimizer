@@ -10,7 +10,11 @@ and one color: no layer pays for more tool changes than a figure would.
 Thin lines at one end of each column count the millimeters of its depth (none for the
 column with no limit), so the columns can still be told apart once printed. A column's
 depth is its object's own "Maximum width of a segmented region" setting; the plate's
-prime volume can be set too, to test both on one print.
+prime volume can be set too, to test both on one print. That one is a print-wide change
+and is made the way every variant's is (Project.build), which also lists it among the
+project's changed settings: Snapmaker Orca prints the preset's value for any setting
+that list doesn't name (a plate "made with prime volume 20" without the entry sliced to
+22.50 g with an 8.80 g tower, the same as at the project's 45; with it, 18.65 g and 4.95 g).
 
 The file is built the way the slicers write a project (the same layout as the column
 plate made by hand on 03/12, which Snapmaker Orca sliced to 22.50 g, 1h20m55s and 80
@@ -23,12 +27,14 @@ from __future__ import annotations
 import io
 import json
 import math
+import os
 import uuid
 import zipfile
 from pathlib import Path
 
+from . import paths
 from .paint import whole_code
-from .project3mf import ProjectError
+from .project3mf import Change, Project, ProjectError
 
 A, B = 16.0, 8.0          # the column's half length and half width (mm)
 ZONE = 8.0                # height of each surface color's zone (mm)
@@ -47,13 +53,14 @@ class TestPlate:
     """The plate as made: the file's bytes and what's on it, for the page to describe."""
 
     def __init__(self, data: bytes, columns: list[dict], height_mm: float, zones: list[int], core: int,
-                 prime_volume: str | None):
+                 prime_volume: str | None, notes: list[str] | None = None):
         self.data, self.columns, self.height_mm = data, columns, height_mm
         self.zones, self.core, self.prime_volume = zones, core, prime_volume
+        self.notes = notes or []   # what the person should check in the slicer (a change it may not keep)
 
     def describe(self) -> dict:
         return {"columns": self.columns, "height_mm": self.height_mm, "zones": self.zones, "core": self.core,
-                "prime_volume": self.prime_volume, "size_mm": [2 * A, 2 * B]}
+                "prime_volume": self.prime_volume, "size_mm": [2 * A, 2 * B], "notes": self.notes}
 
 
 def _uuid(*parts) -> str:
@@ -204,32 +211,56 @@ def _depth_name(d: int) -> str:
     return "Color depth: no limit (0)" if d == 0 else f"Color depth: {d} mm"
 
 
+def _whole(v, what: str) -> int:
+    """A whole number from a request (3, "3"), refusing what only looks like one (2.7, True)."""
+    if isinstance(v, bool) or not isinstance(v, (int, str)):
+        raise ProjectError(f"{what} must be a whole number, not {v!r}")
+    try:
+        return int(v)
+    except ValueError:
+        raise ProjectError(f"{what} must be a whole number, not {v!r}") from None
+
+
+def purge_floor(settings: dict, slots: list[int]) -> float | None:
+    """The largest minimal purge on the tower among these filaments: the slicer primes at least
+    that much whatever the prime volume says, so a smaller prime volume can't be tested."""
+    purge = settings.get("filament_minimal_purge_on_wipe_tower") or []
+    floors = [_first_float(purge[s - 1]) for s in slots if 0 < s <= len(purge)] if isinstance(purge, list) else []
+    return max((f for f in floors if f is not None and math.isfinite(f)), default=None)
+
+
 def make(settings_raw: bytes, application: str | None, core: int, surfaces: list[int], depths: list[int],
-         prime_volume: str | None = None, at: tuple[float, float] | None = None) -> TestPlate:
+         prime_volume: str | None = None, at: tuple[float, float] | None = None, presets=None) -> TestPlate:
     """Build the test plate. `settings_raw` is the project's project_settings.config as stored;
     `surfaces` are the colors to test, one height zone each from the bed up; `depths` the
-    columns' color depths in whole millimeters."""
+    columns' color depths in whole millimeters. `presets` are the project's system presets
+    (found from the settings when not given): a prime volume is recorded against them."""
     settings = json.loads(settings_raw)
     n_fil = len(settings.get("filament_settings_id") or settings.get("filament_colour") or [])
+    core = _whole(core, "the core filament")
     if not 1 <= core <= n_fil:
         raise ProjectError(f"filament {core} isn't one of the project's {n_fil}")
-    surfaces = [int(s) for s in surfaces]
+    surfaces = [_whole(s, "a color to test") for s in surfaces]
     if not surfaces:
         raise ProjectError("pick at least one color to test over the core")
     if len(surfaces) > MAX_SURFACES:
         raise ProjectError(f"a test plate tests at most {MAX_SURFACES} colors")
     if any(not 1 <= s <= n_fil or s == core for s in surfaces) or len(set(surfaces)) != len(surfaces):
         raise ProjectError("the colors to test must be the project's filaments, each once, other than the core")
-    depths = sorted({int(d) for d in depths})
+    depths = sorted({_whole(d, "a color depth") for d in depths})
     if not depths or any(d not in DEPTHS for d in depths):
         raise ProjectError("color depths for the test are 0 (no limit), 1, 2 or 3 mm")
     if prime_volume is not None:
         pv = _first_float(prime_volume)
-        if pv is None or pv <= 0:
+        if pv is None or not math.isfinite(pv) or pv <= 0:
             raise ProjectError("the prime volume must be a positive number")
-        cur = settings.get("prime_volume")
-        settings["prime_volume"] = [str(prime_volume)] if isinstance(cur, list) else str(prime_volume)
-        settings_raw = json.dumps(settings, indent=4, ensure_ascii=False).encode()
+        if "prime_volume" not in settings:
+            raise ProjectError("this project has no prime volume setting to change")
+        floor = purge_floor(settings, [core, *surfaces])
+        if floor is not None and pv < floor:
+            raise ProjectError(f"a prime volume of {pv:g} mm³ can't be tested with these filaments: the slicer primes at least "
+                               f"their minimal purge on the tower ({floor:g} mm³) instead")
+        prime_volume = f"{pv:g}"
     height = ZONE * len(surfaces)
     centers = placement(settings, len(depths), at)
     pieces = []
@@ -239,9 +270,16 @@ def make(settings_raw: bytes, application: str | None, core: int, surfaces: list
                        "vol": vol, "x": x, "y": y, "file": f"3D/Objects/object_{n + 1}.model"})
     key = (core, tuple(surfaces), tuple(depths), prime_volume)
     data = _package(pieces, settings_raw, application, height, key)
+    notes: list[str] = []
+    if prime_volume is not None:
+        # the finished plate is a project like any other; its prime volume changes the way a
+        # variant's does, which keeps the slicer's list of changed settings true
+        plate = Project("color test.3mf", presets=presets, data=data)
+        data = plate.build([Change("prime_volume", prime_volume)])
+        notes = list(plate.notes)
     cols = [{"name": p["name"], "depth_mm": p["depth"], "lines": p["depth"], "volume_cm3": round(p["vol"] / 1000, 2),
              "y": round(p["y"], 2)} for p in pieces]
-    return TestPlate(data, cols, height, surfaces, core, prime_volume)
+    return TestPlate(data, cols, height, surfaces, core, prime_volume, notes)
 
 
 def _model_file(obj_id: int, V: list[tuple], T: list[tuple], key) -> str:
@@ -351,17 +389,35 @@ def for_project(project, plate: int, core: int | None, surfaces: list[int] | Non
         core = bases[0]
     if not surfaces:
         surfaces = [f["slot"] for f in (paint_result or {}).get("by_filament", []) if f["slot"] != core]
-    return make(project._print_raw, project.application, core, list(surfaces)[:MAX_SURFACES], depths, prime_volume)
+    return make(project._print_raw, project.application, core, list(surfaces)[:MAX_SURFACES], depths, prime_volume,
+                presets=project.presets)
 
 
-def save(plate: TestPlate, dest: str | Path, overwrite: bool = False) -> Path:
+def save(plate: TestPlate, dest: str | Path, overwrite: bool = False, source: str | Path | None = None) -> Path:
+    """Write the plate to dest. `source` is the project it was made from: the plate never
+    replaces that file, whoever said "replace" (a Save dialog's own question included)."""
     path = Path(dest).expanduser()
     if path.suffix.lower() != ".3mf":
         path = path.with_name(path.name + ".3mf")
+    # the same file under any spelling (case, links), and the same place spelled through a folder
+    # that doesn't exist yet ("new/../Owl.3mf"), which nothing on disk can compare
+    if source is not None and (paths.same_file(path, source) or path.resolve() == Path(source).expanduser().resolve()):
+        raise ProjectError(f"{path.name} is the project this test plate is made from: save the plate under another name")
     if path.exists() and not overwrite:
         raise ProjectError(f"{path.name} already exists")
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_bytes(plate.data)
-    tmp.replace(path)
+    # a temporary file of its own ("<name>.tmp" could be someone's file, or another save's),
+    # created the ordinary way so the plate gets the permissions any saved file would
+    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex[:8]}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(plate.data)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
     return path

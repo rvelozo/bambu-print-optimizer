@@ -161,6 +161,40 @@ class Recommend(unittest.TestCase):
         self.assertEqual(optimize.recommend(points, {"time_s": 1}, limits)["pick"], "noise")
         self.assertEqual(optimize.recommend(points, {"time_s": 1}, optimize.limits_for({"quality_pct": 90}, {}))["pick"], "trade")
 
+    def test_a_gain_inside_the_noise_is_not_a_recommendation(self):
+        w = {"time_s": 3, "grams": 3, "stiffness": 3}
+        base = {"run_id": "base", **LID_BASE}
+        noise = {"run_id": "walls 250", **LID_BASE, "time_s": LID_BASE["time_s"] - 3.0}     # −3 s, tolerance 17.3 s
+        tol = optimize.thresholds(LID_BASE, TOL)
+        self.assertEqual(optimize.recommend([base, noise], w, {})["pick"], "walls 250")     # what it did without the thresholds
+        r = optimize.recommend([base, noise], w, {}, "base", tol)
+        self.assertEqual((r["pick"], r["front"], r["best_for"]["time_s"]), ("base", ["base"], "base"))
+        # the other side: a gain above the threshold on one goal is a result
+        real = {"run_id": "bridges 100", **LID_BASE, "time_s": LID_BASE["time_s"] - 1130}
+        self.assertEqual(optimize.recommend([base, noise, real], w, {}, "base", tol)["pick"], "bridges 100")
+
+    def test_a_strength_limit_that_cant_be_held_is_said(self):
+        self.assertEqual(optimize.limits_for({"strength_pct": 90}, {"time_s": 5000.0, "stiffness": None}), {})
+        notes = optimize.limit_notes({"strength_pct": 90}, {"time_s": 5000.0, "stiffness": None})
+        self.assertEqual(len(notes), 1)
+        self.assertIn("strength limit wasn't applied", notes[0])
+        self.assertEqual(optimize.limit_notes({"strength_pct": 90}, {"stiffness": 94.6}), [])
+        self.assertEqual(optimize.limit_notes({"max_time_s": 100}, {"stiffness": None}), [])
+        self.assertEqual(optimize.limit_notes({"strength_pct": 90}, {}), [])   # not measured yet: nothing to say
+
+    def test_what_a_request_may_hold(self):
+        from slicer_optimizer.project3mf import ProjectError
+        self.assertEqual(optimize.clean_limits({"strength_pct": "90", "max_time_s": None, "max_grams": "", "other": 1}), {"strength_pct": 90.0})
+        self.assertEqual(optimize.clean_weights({"time_s": 3})["grams"], 0.0)
+        self.assertEqual((optimize.clean_budget(None), optimize.clean_budget("1800"), optimize.clean_allowed(None)), (None, 1800.0, None))
+        for bad in (lambda: optimize.clean_limits({"max_time_s": "2h"}), lambda: optimize.clean_limits(["x"]),
+                    lambda: optimize.clean_limits({"max_grams": float("nan")}), lambda: optimize.clean_weights([1]),
+                    lambda: optimize.clean_weights({"time_s": -1}), lambda: optimize.clean_weights({"time_s": True}),
+                    lambda: optimize.clean_allowed(5), lambda: optimize.clean_allowed("bridge_speed"),
+                    lambda: optimize.clean_budget("soon"), lambda: optimize.clean_budget(float("inf"))):
+            with self.assertRaises(ProjectError):
+                bad()
+
     # The v7 lid, Oct 2026: two bridge speeds give the same grams and stiffness, 19 min apart.
     TIED = [
         {"run_id": "base", "time_s": 8670, "grams": 130.71, "stiffness": 94.6},

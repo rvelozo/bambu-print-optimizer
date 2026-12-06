@@ -274,7 +274,7 @@ async function rerank(app) {
   ui.shown = ranked;
   ui.altPick = null;
   const after = ui.shown.pick && ui.shown.pick.run_id;
-  const n = ui.shown.points.length;
+  const n = (ui.shown.points || []).length;
   ui.rerankNote = !after ? "" : after === before
     ? `Same recommendation: of the ${n} results already sliced, it's still the closest to these priorities.`
     : `Recommendation updated for these priorities, from the ${n} results already sliced.`;

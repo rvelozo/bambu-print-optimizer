@@ -156,6 +156,19 @@ def same_file(a, b) -> bool:
         return False
 
 
+def osascript_command(lines: list[str], args: list[str]) -> list[str]:
+    """The command that runs an AppleScript, given line by line, with its arguments.
+
+    The "--" before the arguments matters. Without it osascript reads a leading
+    argument that starts with "-" as one of its own options, and "-e..." as one more
+    line of script: a file named `-eproperty x : (do shell script "...") --.3mf`
+    ran its shell command when the launcher's alert said it couldn't be opened."""
+    cmd = ["osascript"]
+    for line in lines:
+        cmd += ["-e", line]
+    return cmd + ["--"] + [str(a) for a in args]
+
+
 # ---- one app per data folder -----------------------------------------------------------
 
 def try_lock(fd: int, exclusive: bool = True) -> bool:
